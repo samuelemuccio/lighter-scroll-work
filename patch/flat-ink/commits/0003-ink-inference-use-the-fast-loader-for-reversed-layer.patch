@@ -1,0 +1,131 @@
+From 8bd0151ad2b19509fad697a873ca314e1fa633e6 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 18:00:36 +0100
+Subject: [PATCH 3/5] ink inference: use the fast loader for reversed layers,
+ mirrors, masks and ROIs
+
+The threaded reader was only chosen for ascending layers on whole surfaces. The resident path now also accepts reversed layers. Same TIFF bytes as before.
+---
+ .../vesuvius/ink_detection/inference/infer.py   | 15 ++++++++-------
+ .../ink_detection/inference/resident.py         |  6 +++---
+ vesuvius/tests/ink_detection/test_resident.py   | 17 ++++++++++-------
+ 3 files changed, 21 insertions(+), 17 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/infer.py b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+index 3fcfe574..5628bf52 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+@@ -1394,13 +1394,15 @@ def infer_single_zarr(
+         patch_size=(patch_size, patch_size), mode=blend_mode
+     ).numpy()
+     loader_threads = args.loader_threads
+-    if (device.type == "cuda" and len(args.gpu_ids) <= 1 and blocks
+-            and depth_first and volume.dtype == np.uint8 and volume.chunks
+-            and configured_model.preprocessing == "tifxyz_robust"
+-            and len(layer_indices) == configured_model.input_depth
+-            and np.all(np.diff(layer_indices) == 1) and min(output_shape) >= patch_size
++    local_uint8 = (device.type == "cuda" and len(args.gpu_ids) <= 1 and blocks
++                   and depth_first and volume.dtype == np.uint8 and volume.chunks
++                   and configured_model.preprocessing == "tifxyz_robust" and args.auto_loader)
++    if local_uint8:
++        loader_threads = 4
++    steps = np.diff(layer_indices)
++    if (local_uint8 and len(layer_indices) == configured_model.input_depth
++            and (np.all(steps == 1) or np.all(steps == -1)) and min(output_shape) >= patch_size
+             and mask is None and roi_bounds is None and not args.tta_mirror
+-            and args.auto_loader
+             and output_shape[0] * output_shape[1] <= args.max_ram_accumulation_gb * 1024**3
+             and not isinstance(configured_model.model, ProbabilityMeanEnsemble)):
+         from .resident import groups, predict
+@@ -1423,7 +1425,6 @@ def infer_single_zarr(
+             write_output_tiff(image, None, output_tiff, tile_shape)
+             return
+         LOGGER.info("Using bounded CPU loader")
+-        loader_threads = 4
+     loader_kwargs: dict[str, Any] = {
+         "dataset": dataset,
+         "batch_size": effective_batch_size,
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/resident.py b/vesuvius/src/vesuvius/ink_detection/inference/resident.py
+index 2094e696..66d33ff2 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/resident.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/resident.py
+@@ -55,7 +55,7 @@ def groups(blocks, depth, size, batch):
+ def predict(volume, layers, blocks, weights, configured, device, batch, normalize, probabilities):
+     depth, height, width = len(layers), *volume.shape[1:]
+     size = len(weights)
+-    start = int(layers[0])
++    start, reverse = int(min(layers)), layers[0] > layers[-1]
+     rows = volume.chunks[1]
+     result = np.zeros((height, width), dtype=np.uint8)
+     top = end = 0
+@@ -81,8 +81,8 @@ def predict(volume, layers, blocks, weights, configured, device, batch, normaliz
+                 state[:, :overlap].copy_(sums[:, -overlap:])
+             source, sums, top, end = data, state, first, last
+             for row in range(top + overlap, end, rows):
+-                strip = volume[start:start + depth, row:row + rows, :]
+-                source[:, row-top:row-top+rows].copy_(torch.from_numpy(np.asarray(strip)))
++                strip = torch.from_numpy(np.asarray(volume[start:start + depth, row:row + rows, :]))
++                source[:, row-top:row-top+rows].copy_(strip.flip(0) if reverse else strip)
+                 del strip
+         windows = source.unfold(1, size, 1).unfold(2, size, 1).permute(1, 2, 0, 3, 4)
+         y, x = torch.tensor([(b.y0 - top, b.x0) for b in part], device=device).T
+diff --git a/vesuvius/tests/ink_detection/test_resident.py b/vesuvius/tests/ink_detection/test_resident.py
+index f38e60aa..4fc6df5f 100644
+--- a/vesuvius/tests/ink_detection/test_resident.py
++++ b/vesuvius/tests/ink_detection/test_resident.py
+@@ -50,7 +50,8 @@ def test_robust_tables(device):
+ 
+ 
+ @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+-def test_resident_order_and_edges(monkeypatch):
++@pytest.mark.parametrize("layers", [[1, 2, 3], [3, 2, 1]])
++def test_resident_order_and_edges(monkeypatch, layers):
+     reads = []
+ 
+     class Volume(np.ndarray):
+@@ -70,13 +71,13 @@ def test_resident_order_and_edges(monkeypatch):
+ 
+     def model(x):
+         sizes.append(len(x))
+-        return x[:, :, 1]
++        return x[:, :, 0]
+ 
+     config = SimpleNamespace(model=model, amp_dtype=torch.float16)
+     monkeypatch.setattr(resident, "groups", lambda blocks, d, s, n:
+                         (blocks[i:i+n] for i in range(0, len(blocks), n)))
+     reads.clear()
+-    actual = resident.predict(volume, [1, 2, 3], blocks, weights, config, torch.device("cuda"),
++    actual = resident.predict(volume, layers, blocks, weights, config, torch.device("cuda"),
+                               4, infer.normalize_flat_patch, infer.logits_to_probabilities)
+     assert sizes[0] == 3
+     assert reads == [0, 16, 32]
+@@ -84,17 +85,18 @@ def test_resident_order_and_edges(monkeypatch):
+     counts = np.zeros_like(sums)
+     for b in blocks:
+         region = np.s_[b.y0:b.y0 + 16, b.x0:b.x0 + 16]
+-        patch = volume[1:4][:, region[0], region[1]]
++        patch = np.asarray(volume)[layers][:, region[0], region[1]]
+         if patch.any():
+             norm = infer.normalize_flat_patch(patch, "tifxyz_robust")
+-            sums[region] += torch.tensor(norm[1], device="cuda").sigmoid().cpu().numpy() * weights
++            sums[region] += torch.tensor(norm[0], device="cuda").sigmoid().cpu().numpy() * weights
+             counts[region] += weights
+     np.divide(sums, counts, out=sums, where=counts > 1e-6)
+     np.testing.assert_array_equal(actual, (sums.clip(0, 1) * 255).astype(np.uint8))
+ 
+ 
++@pytest.mark.parametrize("direction", ["forward", "reverse"])
+ @pytest.mark.parametrize("budget", [1, 8192])
+-def test_small_budget_or_cuda_oom_uses_bounded_loader(monkeypatch, tmp_path, budget):
++def test_small_budget_or_cuda_oom_uses_bounded_loader(monkeypatch, tmp_path, budget, direction):
+     class Volume(np.ndarray):
+         chunks = (3, 16, 16)
+ 
+@@ -118,5 +120,6 @@ def test_small_budget_or_cuda_oom_uses_bounded_loader(monkeypatch, tmp_path, bud
+     args = infer.parse_args(["v", "m", "out.tif", "--gpus", "0", "--resident-mib", str(budget)])
+     config = infer.ConfiguredModel(None, 16, 3, "tifxyz_robust", torch.float16)
+     infer.infer_single_zarr(args=args, input_zarr="v", configured_model=config,
+-                           device=torch.device("cuda"), output_tiff=tmp_path / "out.tif")
++                           device=torch.device("cuda"), output_tiff=tmp_path / "out.tif",
++                           layer_direction=direction)
+     assert called == (["bounded"] if budget == 1 else [True, "bounded"])

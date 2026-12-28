@@ -1,0 +1,161 @@
+From f65e80235e64acc9ff1a40b88a2f8a991df595d4 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:39:09 +0100
+Subject: [PATCH 2/7] Only links of joined clusters are sorted again, and those
+ of each cluster are counted out
+
+---
+ sheetwalk/solver.py | 83 ++++++++++++++++++++++++++++++++++++++++++---
+ tests/test_parts.py | 22 ++++++++++++
+ 2 files changed, 100 insertions(+), 5 deletions(-)
+
+diff --git a/sheetwalk/solver.py b/sheetwalk/solver.py
+index 4860011..6ba7334 100644
+--- a/sheetwalk/solver.py
++++ b/sheetwalk/solver.py
+@@ -48,6 +48,60 @@ def bundle(u, v, d, w, count):
+     return pair // count, pair % count, key[:n] % SPAN - SPAN // 2, w[:n].copy()
+ 
+ 
++@nb.njit(cache=True)
++def _renumbered(u, v, d, w, new, shift, joined, count):
++    """The keys, see `bundle`, and weights of bundled links after clusters were joined: those between two clusters
++    that stayed as they were, still in order, and the others, in the order they had."""
++    same, same_w = np.empty(len(u), np.int64), np.empty(len(u))
++    other, other_w, m, n = np.empty(len(u), np.int64), np.empty(len(u)), 0, 0
++    for i in range(len(u)):
++        p, q, step = new[u[i]], new[v[i]], d[i] - (shift[v[i]] - shift[u[i]])
++        if p == q:
++            continue
++        if p > q:
++            p, q, step = q, p, -step
++        key = (p * count + q) * SPAN + step + SPAN // 2
++        if joined[p] or joined[q]:
++            other[n], other_w[n] = key, w[i]
++            n += 1
++        else:
++            same[m], same_w[m] = key, w[i]
++            m += 1
++    return same[:m], same_w[:m], other[:n], other_w[:n]
++
++
++@nb.njit(cache=True)
++def _side_by_side(one, one_w, two, two_w, count):
++    """Two sets of links in order, given by their keys, as one. No key is in both."""
++    n = len(one) + len(two)
++    u, v, d, w = np.empty(n, np.int64), np.empty(n, np.int64), np.empty(n, np.int64), np.empty(n)
++    i = j = 0
++    for k in range(n):
++        if j == len(two) or (i < len(one) and one[i] < two[j]):
++            key, w[k] = one[i], one_w[i]
++            i += 1
++        else:
++            key, w[k] = two[j], two_w[j]
++            j += 1
++        pair = key // SPAN
++        u[k], v[k], d[k] = pair // count, pair % count, key % SPAN - SPAN // 2
++    return u, v, d, w
++
++
++def rebundle(u, v, d, w, new, shift, count):
++    """What `bundle` makes of links that were bundled before clusters were joined.
++
++    new: number of the cluster in which each one is now, rising among those that were joined to none;
++    shift: by how much its nodes moved. Only links of joined clusters have to be sorted again.
++    """
++    joined = np.bincount(new, minlength=count) > 1
++    same, same_w, key, w = _renumbered(u, v, d, w, new, shift, joined, count)
++    order = np.argsort(key, kind="stable")
++    key, w = key[order], w[order]
++    n = _add_equal(key, w)
++    return _side_by_side(same, same_w, key[:n], w[:n], count)
++
++
+ @nb.njit(cache=True)
+ def _clearest(u, v, w, count):
+     """For each cluster its clearest neighbour: margin of the best difference over the second."""
+@@ -96,7 +150,7 @@ def merge(n, a, b, d, w, ratio=0.6):
+         cluster = number[parent[cluster]]
+         count = int(number[-1]) + 1
+         rounds.append(cluster)
+-        u, v, d, w = bundle(number[parent[u]], number[parent[v]], d - (shift[v] - shift[u]), w, count)
++        u, v, d, w = rebundle(u, v, d, w, number[parent], shift, count)
+     return cluster, x, rounds
+ 
+ 
+@@ -128,16 +182,35 @@ def _vote(start, other, want, w, x, order):
+     return gained
+ 
+ 
++@nb.njit(cache=True)
++def _ends(u, v, d, w, count):
++    """The links of each cluster one after the other: where they begin, the other end, difference and weight.
++
++    Those come first in which the cluster is the second one.
++    """
++    start = np.zeros(count + 1, np.int64)
++    for i in range(len(u)):
++        start[u[i] + 1] += 1
++        start[v[i] + 1] += 1
++    for c in range(count):
++        start[c + 1] += start[c]
++    place = start[:-1].copy()
++    other, want, weight = np.empty(2 * len(u), np.int64), np.empty(2 * len(u), np.int64), np.empty(2 * len(u))
++    for here, there, sign in ((v, u, 1), (u, v, -1)):
++        for i in range(len(u)):
++            k = place[here[i]]
++            other[k], want[k], weight[k] = there[i], sign * d[i], w[i]
++            place[here[i]] += 1
++    return start, other, want, weight
++
++
+ def polish(x, a, b, d, w, cluster=None, free=None, sweeps=20):
+     """Move clusters (or single nodes), those marked in `free`, one by one while it helps."""
+     if cluster is None:
+         cluster = np.arange(len(x))
+     count = int(cluster.max()) + 1
+     u, v, r, w = bundle(cluster[a], cluster[b], d - (x[b] - x[a]), w.astype(float), count)
+-    source = np.concatenate([v, u])
+-    order = np.argsort(source, kind="stable")
+-    start = np.searchsorted(source[order], np.arange(count + 1))
+-    other, want, w = np.concatenate([u, v])[order], np.concatenate([r, -r])[order], np.tile(w, 2)[order]
++    start, other, want, w = _ends(u, v, r, w, count)
+     moved = np.zeros(count, np.int64)
+     nodes = np.arange(count) if free is None else np.flatnonzero(free)
+     nodes = np.random.default_rng(0).permutation(nodes)
+diff --git a/tests/test_parts.py b/tests/test_parts.py
+index 517b98f..94d717b 100644
+--- a/tests/test_parts.py
++++ b/tests/test_parts.py
+@@ -56,6 +56,28 @@ def test_moving_regions_ends_at_the_least_sum_there_is(seed):
+     assert (w * np.abs(y[v] - y[u] - d)).sum() == pytest.approx(least)
+ 
+ 
++@pytest.mark.parametrize("seed", range(60))
++def test_links_stay_bundled_when_clusters_are_joined(seed):
++    rng = np.random.default_rng(seed)
++    n = int(rng.integers(2, 60))
++    u, v = rng.integers(0, n, (2, int(rng.integers(0, 600))))
++    u, v, d, w = solver.bundle(u, v, rng.integers(-2, 3, len(u)), rng.exponential(1.0, len(u)), n)
++    # some clusters join another one, which may come before or after them
++    root = rng.random(n) < rng.random()
++    root[rng.integers(n)] = True
++    parent = np.where(root, np.arange(n), rng.choice(np.flatnonzero(root), n))
++    new, shift = (np.cumsum(root) - 1)[parent], np.where(root, 0, rng.integers(-2, 3, n))
++    args = new[u], new[v], d - (shift[v] - shift[u]), w, int(root.sum())
++    for one, other in zip(solver.bundle(*args), solver.rebundle(u, v, d, w, new, shift, args[-1])):
++        assert one.dtype == other.dtype and one.tobytes() == other.tobytes()
++    # and the links of every cluster in the order of a stable sort
++    order = np.argsort(np.concatenate([v, u]), kind="stable")
++    start, *ends = solver._ends(u, v, d, w, n)
++    assert (start == np.searchsorted(np.sort(np.concatenate([v, u])), np.arange(n + 1))).all()
++    for one, other in zip((np.r_[u, v], np.r_[d, -d], np.tile(w, 2)), ends):
++        assert one[order].tobytes() == other.tobytes()
++
++
+ def test_numbers_are_found_although_a_tenth_of_the_links_is_wrong():
+     rng = np.random.default_rng(1)
+     points = rng.uniform(0, 1000, (5000, 3))
+-- 
+2.55.0.windows.1
+

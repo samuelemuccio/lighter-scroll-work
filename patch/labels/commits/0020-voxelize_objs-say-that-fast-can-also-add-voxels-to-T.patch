@@ -1,0 +1,39 @@
+From 6713310ac293bbe5bb52e704c082e57070fab8ae Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:25:41 +0100
+Subject: [PATCH 20/21] voxelize_objs: say that --fast can also add voxels to
+ TIFFs, normals and frames
+
+---
+ vesuvius/README.md                                      | 3 ++-
+ vesuvius/src/vesuvius/label_processing/voxelize_objs.py | 3 ++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/vesuvius/README.md b/vesuvius/README.md
+index 9286cec7..5cb11650 100644
+--- a/vesuvius/README.md
++++ b/vesuvius/README.md
+@@ -59,7 +59,8 @@ python -m vesuvius.label_processing.voxelize_objs /data/surfaces --transform qua
+ ```
+ 
+ `--fast` makes a draft sooner by sampling less, so its output differs: some voxels are missing,
+-or get the label of another surface. Without it every output has the full sampling.
++or get the label of another surface, and TIFFs, normals and frames can gain a few. Without it
++every output has the full sampling.
+ 
+ `--format tifs` writes a complete TIFF stack. Existing affine, normals, surface
+ frame, dtype and chunk options remain available; output filename defaults retain
+diff --git a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+index b5716e2f..00317072 100644
+--- a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
++++ b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+@@ -1154,7 +1154,8 @@ def main():
+     painted = args.format == "zarr" and not (args.output_normals or args.output_surface_frame)
+     if args.fast:
+         print("WARNING: --fast samples less than the default, so the output differs from it: "
+-              "some voxels are missing or get the label of another surface.")
++              "some voxels are missing or get the label of another surface, "
++              "and TIFFs, normals and frames can gain a few.")
+     if painted:  # read before an existing output is replaced
+         with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
+             surfaces = list(executor.map(_load_surface, surface_paths, repeat(transform_info)))

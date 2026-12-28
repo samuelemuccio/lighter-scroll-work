@@ -1,0 +1,183 @@
+From bc55d189dfd8ace9c2557c202646bdfd34313a21 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:57:48 +0100
+Subject: [PATCH 01/21] voxelize_objs: stop writing empty chunks
+
+Label levels are now built with write_pyramid_level and empty slices are no
+longer written to Zarr stores. Missing chunks read as zero, so every level
+holds the same values as before. TIFF output is unchanged.
+---
+ .../label_processing/voxelize_objs.py         | 60 +++++++------------
+ vesuvius/tests/test_voxelize_tifxyz.py        | 38 +++++++++++-
+ 2 files changed, 57 insertions(+), 41 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+index eb2e98ae..592e0229 100644
+--- a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
++++ b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+@@ -6,7 +6,7 @@ import shutil
+ from pathlib import Path
+ import logging
+ from itertools import repeat, product
+-from vc_reader.reader import ZarrWriter, create_group, open_zarr
++from vc_reader.reader import ZarrWriter, create_group, open_zarr, write_pyramid_level
+ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+ import multiprocessing
+ import sys
+@@ -189,7 +189,7 @@ def _get_downsample_datasets():
+     if datasets is None:
+         # The process pool already reads chunks in parallel.
+         parent_ds = open_zarr(state["parent_dataset_path"], threads=1)
+-        target_ds = ZarrWriter.open(state["target_dataset_path"], auth=None)
++        target_ds = ZarrWriter.open(state["target_dataset_path"], skip_empty=True, auth=None)
+         datasets = (parent_ds, target_ds)
+         _DOWNSAMPLE_DATASETS["datasets"] = datasets
+     return datasets
+@@ -299,7 +299,9 @@ def _rechunk(zarr_array, chunk_size, desc, num_workers):
+ 
+     path = zarr_array.path
+     tmp_path = f"{path}__rechunk_tmp"
+-    tmp_array = ZarrWriter.create_like(tmp_path, zarr_array, chunks=target_chunks, overwrite=True, auth=None)
++    tmp_array = ZarrWriter.create_like(
++        tmp_path, zarr_array, chunks=target_chunks, overwrite=True, skip_empty=True, auth=None
++    )
+     tmp_array.attrs.put(dict(zarr_array.attrs))
+ 
+     def copy_chunk(start):
+@@ -868,35 +870,6 @@ def main():
+         "tif_compression": "deflate",
+     }
+ 
+-    def _write_slice_output(zslice, label_img, normals_img, frame_img):
+-        slice_index = int(zslice)
+-        if slice_index < 0 or slice_index >= z_dim:
+-            raise ValueError(
+-                f"Requested slice index {slice_index} is outside the allocated z range "
+-                f"[0, {z_dim - 1}]."
+-            )
+-
+-        if args.format == "zarr":
+-            label_data = np.ascontiguousarray(label_img, dtype=label_datasets[0].dtype)
+-            _write_sparse_slice(label_datasets[0], slice_index, label_data)
+-
+-            if args.output_normals and normals_img is not None and normals_img.size:
+-                normals_data = np.ascontiguousarray(normals_img.astype(normals_dtype, copy=False))
+-                _write_sparse_slice(normals_datasets[0], slice_index, normals_data)
+-
+-            if args.output_surface_frame and frame_img is not None and frame_img.size:
+-                frame_data = np.ascontiguousarray(frame_img.astype(surface_frame_dtype, copy=False))
+-                _write_sparse_slice(surface_frame_datasets[0], slice_index, frame_data)
+-        else:
+-            label_data = np.ascontiguousarray(label_img, dtype=label_dtype)
+-            _write_tif_slice(
+-                out_path,
+-                slice_index,
+-                label_data,
+-                slice_state["tif_slice_digits"],
+-                slice_state["tif_compression"],
+-            )
+-
+     _set_slice_state(slice_state)
+     try:
+         # Open once before threads start; level-zero z chunks are disjoint.
+@@ -912,16 +885,20 @@ def main():
+     finally:
+         _set_slice_state({})
+ 
+-    processed_slice_indices = set(int(z) for z in z_slices.tolist())
+-    if len(processed_slice_indices) < z_dim:
+-        missing_slices = sorted(set(range(z_dim)) - processed_slice_indices)
++    # A TIFF stack needs a file per slice; absent Zarr chunks already read as zero.
++    if args.format == "tifs":
++        missing_slices = sorted(set(range(z_dim)) - set(z_slices.tolist()))
+         if missing_slices:
+             print(f"Writing {len(missing_slices)} empty slices outside the surface bounds.")
+             zero_label = np.zeros((h, w), dtype=label_dtype)
+-            zero_normals = np.zeros((0, 0, 0), dtype=np.float32)
+-            zero_frame = np.zeros((0, 0, 0, 0), dtype=np.float32)
+             for z in tqdm(missing_slices, desc="Empty slices", leave=False):
+-                _write_slice_output(z, zero_label, zero_normals, zero_frame)
++                _write_tif_slice(
++                    out_path,
++                    z,
++                    zero_label,
++                    slice_state["tif_slice_digits"],
++                    slice_state["tif_compression"],
++                )
+ 
+     if args.format == "zarr" and args.chunk_size > 0:
+         label_datasets[0] = _rechunk(
+@@ -1021,8 +998,6 @@ def main():
+                     _set_downsample_state({})
+ 
+     if args.format == "zarr":
+-        populate_downsampled_levels(label_datasets, out_path, axes=(0, 1, 2), desc="Labels")
+-
+         if args.output_normals:
+             populate_downsampled_levels(normals_datasets, normals_out_path, axes=(0, 1, 2), desc="Normals")
+ 
+@@ -1034,6 +1009,11 @@ def main():
+                 desc="Surface frame",
+             )
+ 
++        # Stride-2 decimation like the channel volumes above; all-zero chunks are not stored.
++        for level in range(1, num_levels):
++            print(f"Downsampling labels level {level}", flush=True)
++            write_pyramid_level(out_path, level, reduction="nearest", threads=N_PROCESSES)
++
+         print("Completed OME-Zarr export.")
+     else:
+         print("Completed TIFF slice export.")
+diff --git a/vesuvius/tests/test_voxelize_tifxyz.py b/vesuvius/tests/test_voxelize_tifxyz.py
+index 6765e365..d8c8265f 100644
+--- a/vesuvius/tests/test_voxelize_tifxyz.py
++++ b/vesuvius/tests/test_voxelize_tifxyz.py
+@@ -4,7 +4,7 @@ import sys
+ import numpy as np
+ import pytest
+ from vc_reader import tifxyz
+-from vc_reader.reader import open_zarr
++from vc_reader.reader import ZarrWriter, open_zarr
+ 
+ from vesuvius.label_processing import voxelize_objs as voxelizer
+ 
+@@ -131,3 +131,39 @@ def test_label_overflow_is_rejected_before_sampling(tmp_path, monkeypatch):
+     monkeypatch.setattr(sys, 'argv', ['voxelize_objs', str(tmp_path), '--spatial-shape', '2', '2', '2', '--label-dtype', 'uint8'])
+     with pytest.raises(SystemExit, match='2'):
+         voxelizer.main()
++
++
++def assert_pyramid(root, expected):
++    """Every level is the stride-2 decimation of level 0, and no stored chunk is all zero."""
++    for level in range(voxelizer.PYRAMID_LEVELS):
++        step = 2**level
++        store = ZarrWriter.open(str(root / str(level)), auth=None)
++        np.testing.assert_array_equal(open_zarr(root / str(level))[:], expected[::step, ::step, ::step])
++        for index in store.stored_chunks():
++            region = tuple(slice(i * c, (i + 1) * c) for i, c in zip(index, store.chunks))
++            assert np.any(expected[::step, ::step, ::step][region[:3]]), (level, index)
++
++
++@pytest.mark.parametrize('chunk_size', [0, 4])
++@pytest.mark.parametrize('workers', [1, 4])
++@pytest.mark.parametrize('z', [0, 40])  # first and last slice of an odd-sized volume
++def test_pyramid_stores_only_occupied_chunks(tmp_path, monkeypatch, z, workers, chunk_size):
++    row, col = np.mgrid[:5, :5].astype(np.float32)
++    for name, depth in (('a', z), ('b', abs(z - 6))):  # two meshes, two z bands
++        xyz = np.stack((col + 2, row + 2, np.full_like(row, depth)), axis=-1)
++        tifxyz.write(tmp_path / 'surfaces' / name, tifxyz.Surface(xyz, scale=(1, 1)), tile=16)
++    output = tmp_path / 'labels'
++    monkeypatch.setattr(sys, 'argv', [
++        'voxelize_objs', str(tmp_path / 'surfaces'), '--spatial-shape', '41', '33', '21',
++        '--output_path', str(output), '--num_workers', str(workers), '--chunk_size', str(chunk_size)])
++    voxelizer.main()
++    expected = np.zeros((41, 33, 21), np.uint16)
++    expected[z, 2:7, 2:7] = 1
++    expected[abs(z - 6), 2:7, 2:7] = 2
++    assert_pyramid(output, expected)
++    # A rerun into the existing store must not keep anything from it.
++    for level in (0, 3):
++        stale = ZarrWriter.open(str(output / str(level)), auth=None)
++        stale[:] = 7
++    voxelizer.main()
++    assert_pyramid(output, expected)

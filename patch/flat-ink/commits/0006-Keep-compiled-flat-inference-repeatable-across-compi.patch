@@ -1,0 +1,112 @@
+From e3d719f39e00435e17f7c8cbc7bc46f58431f2c9 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 22:38:34 +0100
+Subject: [PATCH] Keep compiled flat inference repeatable across compilations
+
+By default Inductor times several block sizes of each pointwise kernel at
+its first use and keeps the fastest. The timing is noisy and the block size
+changes the rounding, so every new compilation of the same model moved some
+output pixels. On CUDA, turn that choice off when compiling an ink model.
+
+Measured with ink_9um on PHerc. 0139 w043, Tesla T4, torch 2.12.1: three
+compilations from an empty cache gave three different files before (0.41-0.42%
+of the pixels, one level) and the same file after. Warm runs took 56.6 s
+against 56.5 s, with the same GPU memory.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ vesuvius/docs/ink_detection.md                |  3 +++
+ .../inference/inference_runtime.py            | 20 +++++++++++++-
+ .../test_inference_boundaries.py              | 27 +++++++++++++++++++
+ 3 files changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/vesuvius/docs/ink_detection.md b/vesuvius/docs/ink_detection.md
+index bbda1bd0..ead86ebf 100644
+--- a/vesuvius/docs/ink_detection.md
++++ b/vesuvius/docs/ink_detection.md
+@@ -580,3 +580,6 @@ uv run --no-sync pytest tests -m "not slow and not network"
+   derived pyramid means.
+ - `torch.compile` is best effort. If compilation fails, inference logs a
+   warning and continues eagerly.
++- On CUDA, inference turns off PyTorch's timed choice of pointwise kernels, which
++  made the output change slightly each time the model was recompiled. The output
++  can still differ slightly from `--no-compile`.
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/inference_runtime.py b/vesuvius/src/vesuvius/ink_detection/inference/inference_runtime.py
+index cd3b90c6..e7aed70f 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/inference_runtime.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/inference_runtime.py
+@@ -271,6 +271,23 @@ def _uses_cuda(model: nn.Module) -> bool:
+     return any(parameter.is_cuda for parameter in model.parameters())
+ 
+ 
++def _cuda_compile_settings(mode: str) -> dict:
++    """``mode`` plus the options that make every compilation compute the same values.
++
++    By default Inductor times several block sizes of each pointwise kernel at its
++    first use and keeps the fastest. The timing is noisy and the block size changes
++    the rounding, so two compilations of one model differed in some output pixels.
++    """
++
++    from torch import _inductor
++
++    fixed = {"triton.autotune_pointwise": False, "deterministic": True}
++    known = _inductor.list_options()
++    # torch.compile takes a mode or options, not both.
++    return {"options": {**_inductor.list_mode_options(mode),
++                        **{name: value for name, value in fixed.items() if name in known}}}
++
++
+ def maybe_compile_model(
+     model: nn.Module,
+     *,
+@@ -296,7 +313,8 @@ def maybe_compile_model(
+         LOGGER.info("Triton is not installed; skipping torch.compile for the CUDA model")
+         return model, False
+     try:
+-        compiled_model = compile_fn(model, mode=str(mode), fullgraph=False, dynamic=False)
++        settings = _cuda_compile_settings(str(mode)) if _uses_cuda(model) else {"mode": str(mode)}
++        compiled_model = compile_fn(model, fullgraph=False, dynamic=False, **settings)
+     except Exception as exc:
+         LOGGER.warning("torch.compile failed (%s); continuing eagerly", exc)
+         return model, False
+diff --git a/vesuvius/tests/ink_detection/test_inference_boundaries.py b/vesuvius/tests/ink_detection/test_inference_boundaries.py
+index bb23a182..a6307350 100644
+--- a/vesuvius/tests/ink_detection/test_inference_boundaries.py
++++ b/vesuvius/tests/ink_detection/test_inference_boundaries.py
+@@ -226,6 +226,33 @@ def test_compile_keeps_using_a_backend_that_works(monkeypatch, caplog):
+     assert caplog.text == ""
+ 
+ 
++@pytest.mark.parametrize("missing", [None, "triton.autotune_pointwise"])
++def test_cuda_compile_does_not_pick_kernels_by_timing(monkeypatch, missing):
++    from torch import _inductor
++
++    from vesuvius.ink_detection.inference import inference_runtime
++
++    real_compile, calls = torch.compile, []
++
++    def compile_fn(model, **kwargs):
++        calls.append(kwargs)
++        return real_compile(model, **kwargs)
++
++    known = [name for name in _inductor.list_options() if name != missing]
++    monkeypatch.setattr(_inductor, "list_options", lambda: known)
++    monkeypatch.setattr(inference_runtime, "_uses_cuda", lambda model: True)
++    monkeypatch.setattr(inference_runtime, "has_triton", lambda: True)
++    monkeypatch.setattr(torch, "compile", compile_fn)
++
++    _, enabled = maybe_compile_model(nn.Linear(3, 2), enabled=True, mode="reduce-overhead")
++
++    expected = {**_inductor.list_mode_options("reduce-overhead"),
++                "triton.autotune_pointwise": False, "deterministic": True}
++    expected.pop(missing, None)
++    assert enabled, "torch.compile must accept the options"
++    assert calls == [{"options": expected, "fullgraph": False, "dynamic": False}]
++
++
+ def test_compile_wrapper_keeps_module_behaviour(monkeypatch):
+     """The eager module is the registered child, so .eval() and .to() still reach it."""
+ 
+-- 
+2.55.0.windows.1
+

@@ -1,0 +1,61 @@
+From 316e972ad2cfe9916a5c23d0f52fe9d784ea6ba3 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:50:54 +0100
+Subject: [PATCH 5/8] stos infer: rename --margin to --surface-margin and say
+ that whole cells are computed
+
+---
+ vesuvius/src/vesuvius/ink_detection/stos/README.md | 6 +++---
+ vesuvius/src/vesuvius/ink_detection/stos/infer.py  | 7 ++++---
+ 2 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/ink_detection/stos/README.md b/vesuvius/src/vesuvius/ink_detection/stos/README.md
+index fa209243..4268c0c2 100644
+--- a/vesuvius/src/vesuvius/ink_detection/stos/README.md
++++ b/vesuvius/src/vesuvius/ink_detection/stos/README.md
+@@ -113,15 +113,15 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
+ 	--out /path/to/pred.tif
+ ```
+ 
+-Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (only cells within `--margin` voxels of the surface, default 32, are computed and stored):
++Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (`--surface-margin`, default 32, selects the cells of `--step` voxels that come within that many voxels, along each axis, of a surface vertex; they are computed and stored whole, so the ink ends unevenly, at the margin or beyond it):
+ 
+ ```bash
+ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
+ 	--checkpoint /path/to/checkpoint.pt \
+ 	--volume /path/to/volume.zarr \
+ 	--tifxyz /path/to/segment \
+-	--output-stride 4 --margin 32 \
++	--output-stride 4 --surface-margin 32 \
+ 	--out /path/to/ink.zarr
+ ```
+ 
+-Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. The CT must declare OME transforms, as the open data does, and the overlay sampling should be trilinear. With `--resolution` above 0, `--scale` and `--margin` are in voxels of that level. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` is no CT. Voxel `j` lies on CT voxel `4j`, the model's own lattice.
++Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. The CT must declare OME transforms, as the open data does, and the overlay sampling should be trilinear. With `--resolution` above 0, `--scale` and `--surface-margin` are in voxels of that level. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` is no CT. Voxel `j` lies on CT voxel `4j`, the model's own lattice.
+diff --git a/vesuvius/src/vesuvius/ink_detection/stos/infer.py b/vesuvius/src/vesuvius/ink_detection/stos/infer.py
+index 685b70cb..07084fb6 100644
+--- a/vesuvius/src/vesuvius/ink_detection/stos/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/stos/infer.py
+@@ -26,10 +26,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+     parser.add_argument("--tifxyz", type=Path, default=None)
+     parser.add_argument("--scale", type=float, default=1.0)
+     parser.add_argument(
+-        "--margin",
++        "--surface-margin",
+         type=float,
+         default=32.0,
+-        help="with --tifxyz and --output-stride: voxels kept on every side of the surface, so it can still be edited",
++        help="with --tifxyz and --output-stride: compute every cell of --step voxels that comes within this many voxels, "
++        "along each axis, of a surface vertex. Cells are whole, so the ink reaches further in places (default: 32)",
+     )
+     parser.add_argument("--batch-size", type=int, default=8)
+     parser.add_argument("--step", type=int, default=None)
+@@ -638,7 +639,7 @@ def main(argv: list[str] | None = None) -> None:
+             model,
+             volume,
+             pts_zyx_P3,
+-            margin=args.margin,
++            margin=args.surface_margin,
+             batch_size=args.batch_size,
+             step=step,
+             device=device,

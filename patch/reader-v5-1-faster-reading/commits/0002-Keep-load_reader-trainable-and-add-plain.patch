@@ -1,0 +1,101 @@
+From 10f89752bccaf897764bf09d2dc7944f7559dd93 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:32:28 +0100
+Subject: [PATCH 2/6] Keep load_reader trainable and add --plain
+
+load_reader gives the plain float32 network as before. The commands ask for the fast kernels with fast=True, --plain leaves them out.
+---
+ README.md                |  8 ++++++++
+ src/reader_v5/cli.py     |  3 ++-
+ src/reader_v5/network.py |  4 ++--
+ tests/test_fast.py       | 14 +++++++++++++-
+ 4 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/README.md b/README.md
+index 044f771..f57c2e0 100644
+--- a/README.md
++++ b/README.md
+@@ -68,6 +68,8 @@ reader-v5 read-tifxyz --tifxyz my_segment/ --zarr https://.../scan.zarr --ckpt r
+ - **Scans:** made for 8 to 9.4 µm scans. On a 2.4 µm scan add `--level 2`, which reads its 9.6 µm level.
+ - **Compressed scans:** the [volcomp copies](https://dl.ash2txt.org/community-uploads/forrest/volcomp/) by Forrest need the
+   `volcomp-zarr` package from [volume-compressor](https://github.com/SuperOptimizer/volume-compressor/tree/HEAD/python).
++- **The original network:** on an NVIDIA GPU the commands run it with faster kernels, and a grey level can round differently. `--plain`
++  runs it as it was published.
+ - **Layer order:** V5 finds it by itself. When it is not sure it saves both readings, so you can keep the one that shows letters.
+ 
+ ### Get the best reading out of your sheet
+@@ -108,6 +110,12 @@ reader-v5 read-tifxyz --tifxyz my_segment/ --zarr https://.../scan.zarr --ckpt r
+   --direction forward --level 1 --scale 0.625 --view 1 1.5 --passes 4
+ ```
+ 
++### Use it from Python
++
++`load_reader("reader-v5.pt", device)` gives the plain PyTorch network in float32, which can be trained further after `.train()`.
++`load_reader("reader-v5.pt", "cuda", fast=True)` is what the commands use: it swaps in the faster kernels and half precision, and that
++model only reads.
++
+ Tables for every test page and the settings of the pictures are in [BENCHMARKS.md](BENCHMARKS.md).
+ 
+ ## Training data
+diff --git a/src/reader_v5/cli.py b/src/reader_v5/cli.py
+index 2e13043..14218e8 100644
+--- a/src/reader_v5/cli.py
++++ b/src/reader_v5/cli.py
+@@ -144,7 +144,7 @@ def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None) -> dict[b
+     """Read, save the map(s), and return the focus offsets for each direction that was read.
+     stacks: one 21-layer stack per depth view; several views are averaged into one map."""
+     t = time.time()
+-    model = load_reader(args.ckpt, args.device)
++    model = load_reader(args.ckpt, args.device, not args.plain)
+     shape = next(iter(stacks.values())).shape
+     scaled = {v: rescale(s, args.voxel_um, args.scale) for v, s in stacks.items()}
+     if args.direction == "auto":
+@@ -253,6 +253,7 @@ def main(argv: list[str] | None = None) -> None:
+         p.add_argument("--scale", type=positive, default=1.0, help="read the page larger or smaller; 1.2 can separate soft letters better")
+         p.add_argument("--passes", type=int, default=1, choices=[1, 4, 8], help="also read turned and mirrored copies")
+         p.add_argument("--overlap", type=float, default=0.5)
++        p.add_argument("--plain", action="store_true", help="read with the network as it was published, without the faster CUDA kernels")
+         p.add_argument("--batch-size", type=int, default=6)
+         p.add_argument("--device", help="cuda or cpu (default: the GPU when PyTorch sees one)")
+         p.add_argument("--save-offset", action="store_true", help="also save the auto-focus offset map, in layers of the volume (read-sv) or voxels of the scan (read-tifxyz)")
+diff --git a/src/reader_v5/network.py b/src/reader_v5/network.py
+index 6d5c801..66e60eb 100644
+--- a/src/reader_v5/network.py
++++ b/src/reader_v5/network.py
+@@ -360,8 +360,8 @@ class ReaderV5(nn.Module):
+         return 0.5 * (self.focus_volumetric.offset_and_side(x)[1].float() + self.focus_planar.offset_and_side(x)[1].float())
+ 
+ 
+-def load_reader(path: str | Path, device: str = "cuda", fast: bool = True) -> ReaderV5:
+-    """Load a checkpoint; fast=True uses the fused CUDA kernels when possible, fast=False gives the trainable plain network."""
++def load_reader(path: str | Path, device: str = "cuda", fast: bool = False) -> ReaderV5:
++    """Load a checkpoint. fast=True swaps in the fused CUDA kernels where they run: the same readings sooner, but the model can no longer be trained."""
+     ck = torch.load(str(path), map_location="cpu", weights_only=True)
+     if ck.get("format") != "reader-v5":
+         raise ValueError(f"{path} is not a Reader V5 checkpoint")
+diff --git a/tests/test_fast.py b/tests/test_fast.py
+index 61e93fc..e46bc92 100644
+--- a/tests/test_fast.py
++++ b/tests/test_fast.py
+@@ -73,5 +73,17 @@ def test_a_failed_acceleration_gives_the_plain_network(tmp_path, monkeypatch, ca
+     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+     monkeypatch.setattr(torch.nn.Module, "to", lambda self, *a, **k: self)
+     monkeypatch.setattr(fast, "accelerate", broken)
+-    assert isinstance(load_reader(path, "cuda").planar, PlanarReader)
++    assert isinstance(load_reader(path, "cuda", fast=True).planar, PlanarReader)
+     assert "no kernels" in capsys.readouterr().out
++
++
++@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"))])
++def test_the_library_gives_a_network_that_can_be_trained(tmp_path, device):
++    path = tmp_path / "ckpt.pt"
++    torch.save({"format": "reader-v5", "w_volumetric": 0.8, "w_plain": 0.55, "state_dict": ReaderV5().state_dict()}, path)
++    model = load_reader(path, device).train()
++    ink, dz = model(torch.randn(1, 1, LAYERS, 64, 64, device=device))
++    (ink.mean() + dz.mean()).backward()
++    params = [p for p in model.parameters() if p.requires_grad]
++    assert params and all(p.dtype == torch.float32 for p in params)
++    assert sum(p.grad is not None and bool(p.grad.abs().sum() > 0) for p in params) > 0.9 * len(params)
+-- 
+2.55.0.windows.1
+

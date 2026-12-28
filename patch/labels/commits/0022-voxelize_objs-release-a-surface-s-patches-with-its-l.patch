@@ -1,0 +1,147 @@
+From ea58fedc28f1b32d45376986f657fc353733a484 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 23:44:38 +0100
+Subject: [PATCH] voxelize_objs: release a surface's patches with its last
+ block
+
+With more than one surface, turn off the zarr read pool while loading and
+drop each surface's patches once its last block is painted. A single
+surface keeps the previous path. Labels are unchanged.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../label_processing/voxelize_objs.py         | 20 ++++++--
+ vesuvius/tests/test_voxelize_tifxyz.py        | 51 +++++++++++++++++++
+ 2 files changed, 68 insertions(+), 3 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+index 00317072..9e1a01db 100644
+--- a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
++++ b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+@@ -18,6 +18,7 @@ from tqdm import tqdm  # Progress bar
+ from vc_reader.affine import Affine
+ from vc_reader.geometry import transform_points
+ from vc_reader.resident import GridField
++from vc_reader.reader import set_output_pool_bytes
+ from vc_reader import tifxyz
+ 
+ # Determine default number of workers: half of CPU count (at least 1)
+@@ -889,7 +890,8 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
+     class Windows(dict):
+         """The patches that one slab needs of each surface, made when a chunk first asks for them."""
+         def __init__(self, near):
+-            self.near = near
++            self.near, self.waiting = near, np.ones(len(near), np.bool_)
++            self.left = np.bincount(labels[near], minlength=len(surfaces) + 1)
+ 
+         def __missing__(self, label):
+             vertices = surfaces[label - 1][0]
+@@ -899,6 +901,14 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
+             self[label] = window, (int(low[0]), int(low[1]))
+             return self[label]
+ 
++        def painted(self, label, some):
++            """Drop the patches of a surface with its last block: they take four times its vertices."""
++            places = np.searchsorted(self.near, some)
++            self.left[label] -= np.count_nonzero(self.waiting[places])
++            self.waiting[places] = False
++            if not self.left[label]:
++                del self[label]  # a chunk that only shares a block with an earlier one makes them again
++
+     def paint(level, z, row, col, near, windows):
+         """One chunk of a level through the slab at ``z``, made of up to four of the level below."""
+         chunk = levels[level].chunks[1:]
+@@ -911,8 +921,10 @@ def _paint_labels(surfaces, spatial_shape, levels, workers, fast):
+         if level == 0:
+             inside = brick[:, :height - low[1], :width - low[2]]
+             for label in np.unique(labels[near])[::-1]:  # later surfaces win: they go first
+-                _paint(inside, low, label, *windows[label], blocks[near[labels[near] == label]], fast,
+-                       *surfaces[label - 1][1:])
++                some = near[labels[near] == label]
++                _paint(inside, low, label, *windows[label], blocks[some], fast, *surfaces[label - 1][1:])
++                if len(surfaces) > 1:  # the slab drops the patches of a single surface anyway
++                    windows.painted(label, some)
+         else:
+             for r, c in product(range(2), repeat=2):
+                 finer = paint(level - 1, z, 2 * row + r, 2 * col + c, near, windows)
+@@ -1157,6 +1169,8 @@ def main():
+               "some voxels are missing or get the label of another surface, "
+               "and TIFFs, normals and frames can gain a few.")
+     if painted:  # read before an existing output is replaced
++        if len(surface_paths) > 1:
++            set_output_pool_bytes(0)  # it would keep the read buffers of every surface, up to 1 GiB, and nothing reads later
+         with ThreadPoolExecutor(max_workers=N_PROCESSES) as executor:
+             surfaces = list(executor.map(_load_surface, surface_paths, repeat(transform_info)))
+         _warn_outside([boxes for _, _, boxes in surfaces], args.spatial_shape)
+diff --git a/vesuvius/tests/test_voxelize_tifxyz.py b/vesuvius/tests/test_voxelize_tifxyz.py
+index a1539b4b..750b168d 100644
+--- a/vesuvius/tests/test_voxelize_tifxyz.py
++++ b/vesuvius/tests/test_voxelize_tifxyz.py
+@@ -1,6 +1,7 @@
+ """Bicubic tifxyz voxelization, including the existing output formats."""
+ import json
+ import sys
++import weakref
+ 
+ import numpy as np
+ import pytest
+@@ -336,6 +337,56 @@ def test_painted_labels_match_the_sampled_surfaces(tmp_path, monkeypatch, axes,
+     assert results[0] == results[1]
+ 
+ 
++def test_patches_of_a_surface_go_with_its_last_block(tmp_path, monkeypatch):
++    row, col = np.mgrid[:40, :40].astype(np.float32)
++    for index in range(4):
++        xyz = np.stack((col + 5, 10 * index + 5 + np.sin(col), row + 2), axis=-1)
++        tifxyz.write(tmp_path / 'in' / str(index), tifxyz.Surface(xyz), tile=16)
++    alive, most, patches, load = [], [], voxelizer._patches, voxelizer._load_surface
++
++    def counted(*args):
++        window = patches(*args)
++        alive.append(weakref.ref(window))
++        most.append(sum(ref() is not None for ref in alive))
++        return window
++
++    def loaded(*args):
++        result = load(*args)
++        alive.clear()
++        most.clear()
++        return result
++
++    monkeypatch.setattr(voxelizer, '_patches', counted)
++    monkeypatch.setattr(voxelizer, '_load_surface', loaded)
++    for chunk_size, limit in ((0, 1), (16, 4)):  # one chunk per slice, then chunks that share blocks
++        monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '45', '50', '50', '--num_workers', '1',
++                                          '--chunk_size', str(chunk_size), '--output_path', str(tmp_path / f'out{chunk_size}')])
++        voxelizer.main()
++        assert 0 < max(most) <= limit
++    one, many = (np.asarray(open_zarr(tmp_path / name / '0')[:]) for name in ('out0', 'out16'))
++    assert sorted(np.unique(one)) == [0, 1, 2, 3, 4]
++    np.testing.assert_array_equal(one, many)
++
++
++def test_a_single_surface_keeps_its_patches_and_read_buffers(tmp_path, monkeypatch):
++    row, col = np.mgrid[:40, :40].astype(np.float32)
++    tifxyz.write(tmp_path / 'in', tifxyz.Surface(np.stack((col + 5, 15 + np.sin(col), row + 2), axis=-1)), tile=16)
++    calls, patches, load = [], voxelizer._patches, voxelizer._load_surface
++
++    def loaded(*args):
++        result = load(*args)
++        calls.clear()
++        return result
++
++    monkeypatch.setattr(voxelizer, '_patches', lambda *args: calls.append(args[1].start) or patches(*args))
++    monkeypatch.setattr(voxelizer, '_load_surface', loaded)
++    monkeypatch.setattr(voxelizer, 'set_output_pool_bytes', lambda size: pytest.fail('one surface leaves the pool alone'))
++    monkeypatch.setattr(sys, 'argv', ['voxelize', str(tmp_path / 'in'), '--spatial-shape', '45', '50', '50', '--num_workers', '1',
++                                      '--chunk_size', '16', '--output_path', str(tmp_path / 'out')])
++    voxelizer.main()
++    assert len(calls) == 2  # once for each slab of 32 slices
++
++
+ def whole_surface(path):
+     """The arguments of ``_paint`` after the label, for every cell of a surface."""
+     (vertices, *geometry), blocks, _ = voxelizer._load_surface(path, None)
+-- 
+2.55.0.windows.1
+

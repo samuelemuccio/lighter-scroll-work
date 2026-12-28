@@ -1,0 +1,68 @@
+From bcb5ca3f084b06d3a3426909091b8aa1736d60d4 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:50:14 +0100
+Subject: [PATCH 21/21] vesuvius: declare numba and tqdm in the label-transfer
+ extra
+
+---
+ vesuvius/README.md      | 2 +-
+ vesuvius/pyproject.toml | 2 ++
+ vesuvius/uv.lock        | 4 ++++
+ 3 files changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/vesuvius/README.md b/vesuvius/README.md
+index 5cb11650..4c5f557a 100644
+--- a/vesuvius/README.md
++++ b/vesuvius/README.md
+@@ -46,7 +46,7 @@ The historical `vesuvius.voxelize_obj` command now accepts a tifxyz directory
+ Use `--recursive` to include nested directories. It reads geometry and optional
+ masks with `vc_reader.tifxyz`, sampling bicubic patches without triangulation.
+ Use a current `vc_reader` build with `Surface.points_at(..., tangents=True)`.
+-The CPU install below is enough with `pip install numba tqdm`; PyTorch is not needed.
++The `label-transfer` extra is enough; PyTorch is not needed.
+ 
+ `--spatial-shape` is the Z, Y, X shape of the scan level that the labels are for.
+ Surfaces are usually stored in voxels of the full-resolution scan, so labels for a
+diff --git a/vesuvius/pyproject.toml b/vesuvius/pyproject.toml
+index 370e27b4..bc13bb9f 100644
+--- a/vesuvius/pyproject.toml
++++ b/vesuvius/pyproject.toml
+@@ -106,6 +106,8 @@ tests = ["pytest>=8.4.2", "tifffile>=2024.8.30"]
+ label-transfer = [
+     "vc-reader",
+     "scipy>=1.13.1",
++    "numba>=0.60.0",
++    "tqdm>=4.67.1",
+ ]
+ 
+ # Convenience alias to install everything
+diff --git a/vesuvius/uv.lock b/vesuvius/uv.lock
+index dd2e2298..c0b4c42a 100644
+--- a/vesuvius/uv.lock
++++ b/vesuvius/uv.lock
+@@ -3753,7 +3753,9 @@ gui = [
+     { name = "pyqt6" },
+ ]
+ label-transfer = [
++    { name = "numba" },
+     { name = "scipy" },
++    { name = "tqdm" },
+     { name = "vc-reader" },
+ ]
+ models = [
+@@ -3838,6 +3840,7 @@ requires-dist = [
+     { name = "nnunetv2", marker = "extra == 'all'", specifier = ">=2.8.1,<2.9" },
+     { name = "nnunetv2", marker = "extra == 'models'", specifier = ">=2.8.1,<2.9" },
+     { name = "numba", marker = "extra == 'all'", specifier = ">=0.60.0" },
++    { name = "numba", marker = "extra == 'label-transfer'", specifier = ">=0.60.0" },
+     { name = "numba", marker = "extra == 'models'", specifier = ">=0.60.0" },
+     { name = "numcodecs", marker = "extra == 'all'", specifier = ">=0.15.1,<0.17" },
+     { name = "numcodecs", marker = "extra == 'models'", specifier = ">=0.15.1,<0.17" },
+@@ -3887,6 +3890,7 @@ requires-dist = [
+     { name = "torchvision", marker = "sys_platform != 'win32' and extra == 'models'", specifier = ">=0.27" },
+     { name = "tqdm", marker = "extra == 'all'", specifier = ">=4.67.1" },
+     { name = "tqdm", marker = "extra == 'blending'", specifier = ">=4.67.1" },
++    { name = "tqdm", marker = "extra == 'label-transfer'", specifier = ">=4.67.1" },
+     { name = "tqdm", marker = "extra == 'models'", specifier = ">=4.67.1" },
+     { name = "vc-object-store", marker = "extra == 'all'", editable = "../vc_object_store" },
+     { name = "vc-object-store", marker = "extra == 'models'", editable = "../vc_object_store" },

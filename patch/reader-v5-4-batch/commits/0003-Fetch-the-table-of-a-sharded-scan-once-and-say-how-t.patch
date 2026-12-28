@@ -1,0 +1,111 @@
+From e4242577401373574095acba0fdb00607b556cc3 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:12:15 +0100
+Subject: [PATCH 3/6] Fetch the table of a sharded scan once, and say how to
+ read the compact copies of the bucket
+
+---
+ README.md            |  3 +++
+ src/reader_v5/cli.py | 23 ++++++++++++++++++++++-
+ tests/test_reader.py | 23 +++++++++++++++++++++++
+ 3 files changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/README.md b/README.md
+index 735c2ea..91ab1fe 100644
+--- a/README.md
++++ b/README.md
+@@ -72,6 +72,9 @@ reader-v5 read-tifxyz --tifxyz my_segment/ --zarr https://.../scan.zarr --ckpt r
+   not the same, so check anything that matters with the normal reading.
+ - **Compressed scans:** the [volcomp copies](https://dl.ash2txt.org/community-uploads/forrest/volcomp/) by Forrest need the
+   `volcomp-zarr` package from [volume-compressor](https://github.com/SuperOptimizer/volume-compressor/tree/HEAD/python).
++- **Smaller downloads:** the public bucket also holds lossless copies of the scans, named like the scan with
++  `-fast-q1-c64-v0.3.2.vcd3d.zarr` at the end. They need Python 3.12 or newer and `pip install "vc-delta3d[zarr]"`, and give the same layers with a quarter
++  to a sixth of the download. Some new scans exist only in this form.
+ - **The original network:** on an NVIDIA GPU the commands run it with faster kernels, and a grey level can round differently. `--plain`
+   runs it as it was published.
+ - **Layer order:** V5 finds it by itself. When it is not sure it saves both readings, so you can keep the one that shows letters.
+diff --git a/src/reader_v5/cli.py b/src/reader_v5/cli.py
+index 4f5067e..3bd9ad5 100644
+--- a/src/reader_v5/cli.py
++++ b/src/reader_v5/cli.py
+@@ -20,6 +20,8 @@ import scipy      # scipy.ndimage takes half a second to load and read-sv never
+ import tifffile
+ import torch
+ import zarr
++from zarr.abc.store import SuffixByteRequest
++from zarr.storage import FsspecStore, WrapperStore
+ 
+ from .infer import BATCH, find_direction, read_slab
+ from .network import LAYERS, load_reader
+@@ -61,6 +63,25 @@ def persist(work):
+             time.sleep(wait)
+ 
+ 
++class Tables(WrapperStore):
++    """A sharded scan ends each file with the table of its pieces, and zarr asks for the table again with every piece. Here it is fetched once."""
++
++    def __init__(self, store):
++        super().__init__(store)
++        self.tables = {}
++
++    async def get(self, key, prototype, byte_range=None):
++        if not isinstance(byte_range, SuffixByteRequest):
++            return await super().get(key, prototype, byte_range)
++        if key not in self.tables:
++            self.tables[key] = asyncio.ensure_future(super().get(key, prototype, byte_range))       # shared at once: many pieces ask together
++        try:
++            return await asyncio.shield(self.tables[key])
++        except Exception:
++            self.tables.pop(key, None)      # persist() asks again
++            raise
++
++
+ def open_array(path: str, level: int = 0):
+     """One level of a scan. Online scans: a dropped connection is tried again, a scan or level that is not there fails at once."""
+     try:
+@@ -69,7 +90,7 @@ def open_array(path: str, level: int = 0):
+         pass
+ 
+     def look():
+-        z = zarr.open(path, mode="r")
++        z = zarr.open(Tables(FsspecStore.from_url(path, read_only=True)) if "://" in path else path, mode="r")
+         return (z, True) if hasattr(z, "shape") else (z[str(level)], False)
+ 
+     z, single = persist(look) if "://" in path else look()
+diff --git a/tests/test_reader.py b/tests/test_reader.py
+index 28802c9..b4f05be 100644
+--- a/tests/test_reader.py
++++ b/tests/test_reader.py
+@@ -322,6 +322,29 @@ def test_an_overloaded_server_is_asked_again(monkeypatch, status, again):
+     assert waits == ([1, 3, 10, 30] if again else [])
+ 
+ 
++def test_the_table_of_a_sharded_scan_is_fetched_once():
++    from zarr.abc.store import SuffixByteRequest
++    from zarr.storage import MemoryStore, WrapperStore
++    asked = []
++
++    class Counting(WrapperStore):
++        async def get(self, key, prototype, byte_range=None):
++            if isinstance(byte_range, SuffixByteRequest):
++                asked.append(key)
++                if len(asked) == 1:
++                    raise ConnectionError("dropped")
++            return await super().get(key, prototype, byte_range)
++
++    level, store = np.random.default_rng(0).integers(0, 255, (32, 32, 32), np.uint8), MemoryStore()
++    zarr.create_array(store, data=level, chunks=(8, 8, 8), shards=(16, 16, 32))
++    scan = zarr.open(cli.Tables(Counting(store)), mode="r")
++    with pytest.raises(ConnectionError):
++        scan[:8, :8, :8]        # a dropped table is not kept
++    pieces = [scan[z:z + 8, y:y + 8, x:x + 8] for z in range(0, 32, 8) for y in range(0, 32, 8) for x in range(0, 32, 8)]
++    assert np.array_equal(np.stack(pieces).reshape(4, 4, 4, 8, 8, 8).transpose(0, 3, 1, 4, 2, 5).reshape(level.shape), level)
++    assert np.array_equal(scan[:], level) and len(asked) == 5 and len(set(asked)) == 4
++
++
+ def test_a_surface_volume_is_opened_once(tmp_path, monkeypatch):
+     zarr.save_array(str(tmp_path / "sv.zarr"), np.full((21, 40, 40), 9, np.uint8))
+     opened, real = [], cli.open_array
+-- 
+2.55.0.windows.1
+

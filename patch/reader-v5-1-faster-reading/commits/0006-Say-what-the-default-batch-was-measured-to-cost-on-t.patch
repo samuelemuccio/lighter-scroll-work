@@ -1,0 +1,26 @@
+From 8cde83286ee1c6818201795d0c6895c2c1335093 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 00:21:05 +0100
+Subject: [PATCH 6/6] Say what the default batch was measured to cost on two
+ cards
+
+---
+ src/reader_v5/infer.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/reader_v5/infer.py b/src/reader_v5/infer.py
+index 1a14191..54b76c6 100644
+--- a/src/reader_v5/infer.py
++++ b/src/reader_v5/infer.py
+@@ -10,7 +10,7 @@ import torch
+ from .network import LAYERS, ReaderV5
+ 
+ TILE = 384
+-BATCH = 3      # tiles read at once; 6 is a few percent faster and takes 1.7 times the card memory
++BATCH = 3      # tiles read at once; 6 takes 1.7 times the card memory, and was 3% faster on one card and 3% slower on another
+ 
+ 
+ def _scaling(patch: np.ndarray) -> tuple:
+-- 
+2.55.0.windows.1
+

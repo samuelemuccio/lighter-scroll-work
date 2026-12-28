@@ -1,0 +1,127 @@
+From 1f7b3d0963019ec6ba9684d26a94c1593c955804 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:50:33 +0100
+Subject: [PATCH 4/8] stos infer: refuse a CT level without OME transforms when
+ other levels have them
+
+---
+ .../src/vesuvius/ink_detection/stos/infer.py  | 33 ++++++++----
+ .../tests/ink_detection/test_stos_infer.py    | 50 +++++++++++++++++++
+ 2 files changed, 72 insertions(+), 11 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/ink_detection/stos/infer.py b/vesuvius/src/vesuvius/ink_detection/stos/infer.py
+index c754507e..685b70cb 100644
+--- a/vesuvius/src/vesuvius/ink_detection/stos/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/stos/infer.py
+@@ -321,6 +321,20 @@ def _halve_logits(data_u8_DHW: np.ndarray) -> np.ndarray:
+         return logits_to_u8(np.log(mean_DHW / (1.0 - mean_DHW)))
+ 
+ 
++def _level_transforms(multiscales: dict | None, resolution: int) -> list[dict]:
++    """OME transforms of one CT level, then those of the series; none if no level declares any."""
++    levels = {str(d.get("path")): d.get("coordinateTransformations") for d in (multiscales or {}).get("datasets", [])}
++    if not any(levels.values()):
++        return []
++    if not levels.get(str(resolution)):
++        raise ValueError(
++            f"--resolution {resolution}: the CT declares OME transforms for level(s) "
++            f"{', '.join(level for level, transforms in levels.items() if transforms)} and not for this one, "
++            "so the ink cannot be placed over it"
++        )
++    return levels[str(resolution)] + multiscales.get("coordinateTransformations", [])
++
++
+ def write_cells(
+     output_path: Path, cells_C3: np.ndarray, data_u8_CDHW: np.ndarray, *, volume_shape, stride: int,
+     ct_multiscales: dict | None, resolution: int, overwrite: bool, levels: int = 4,
+@@ -331,16 +345,13 @@ def write_cells(
+     if output_path.exists() and not overwrite:
+         raise FileExistsError(f"output already exists: {output_path}")
+     entry = ome_multiscales(name=output_path.stem, levels=levels - 1)
+-    scale, origin = [float(2**resolution)] * 3, [0.0] * 3
+-    for dataset in (ct_multiscales or {}).get("datasets", []):
+-        if str(dataset.get("path")) == str(resolution) and dataset.get("coordinateTransformations"):
+-            scale = [1.0] * 3
+-            # The transforms of the whole series apply after those of the level.
+-            for t in dataset["coordinateTransformations"] + ct_multiscales.get("coordinateTransformations", []):
+-                if t["type"] == "scale":
+-                    scale, origin = ([v * f for v, f in zip(values, t["scale"])] for values in (scale, origin))
+-                elif t["type"] == "translation":
+-                    origin = [v + f for v, f in zip(origin, t["translation"])]
++    transforms = _level_transforms(ct_multiscales, resolution)
++    scale, origin = [1.0 if transforms else float(2**resolution)] * 3, [0.0] * 3
++    for t in transforms:
++        if t["type"] == "scale":
++            scale, origin = ([v * f for v, f in zip(values, t["scale"])] for values in (scale, origin))
++        elif t["type"] == "translation":
++            origin = [v + f for v, f in zip(origin, t["translation"])]
+     if ct_multiscales and ct_multiscales.get("axes"):
+         entry["axes"] = ct_multiscales["axes"]
+     for level, dataset in enumerate(entry["datasets"]):
+@@ -621,7 +632,7 @@ def main(argv: list[str] | None = None) -> None:
+         if args.out.exists() and not args.overwrite:
+             raise FileExistsError(f"output already exists: {args.out}")
+         multiscales = open_volume_root(args.volume, args.auth_json).attrs.get("multiscales")
+-        if not multiscales or not any(d.get("coordinateTransformations") for d in multiscales[0]["datasets"]):
++        if not _level_transforms(multiscales[0] if multiscales else None, args.resolution):
+             print("warning: the CT declares no OME transforms, so VC3D will not place this ink over it")
+         layers = infer_near_surface(
+             model,
+diff --git a/vesuvius/tests/ink_detection/test_stos_infer.py b/vesuvius/tests/ink_detection/test_stos_infer.py
+index 63de3361..08265d94 100644
+--- a/vesuvius/tests/ink_detection/test_stos_infer.py
++++ b/vesuvius/tests/ink_detection/test_stos_infer.py
+@@ -369,3 +369,53 @@ def test_write_cells_at_the_volume_edge_with_series_transforms(tmp_path: Path) -
+     np.testing.assert_allclose(
+         root.attrs["multiscales"][0]["datasets"][0]["coordinateTransformations"][0]["scale"], [9.6] * 3
+     )
++
++
++def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_path: Path, monkeypatch) -> None:
++    from types import SimpleNamespace
++
++    from vc_reader import tifxyz
++    from vc_reader.reader import create_group
++    from vesuvius.ink_detection.stos import infer
++
++    def level(path, *transforms):
++        return {"path": path, "coordinateTransformations": list(transforms)}
++
++    scale = {"type": "scale", "scale": [2.4, 2.4, 2.4]}
++    yy_HW, xx_HW = np.meshgrid(np.arange(4, 12, 4), np.arange(4, 12, 4), indexing="ij")
++    xyz_HW3 = np.stack([xx_HW, yy_HW, np.full_like(yy_HW, 8)], axis=-1).astype(np.float32)
++    tifxyz.write(str(tmp_path / "surf"), tifxyz.Surface(xyz_HW3, scale=(1.0, 1.0)), overwrite=True, mask=False)
++    model = SimpleNamespace(config=SimpleNamespace(view_side=8, field_stride=4), eval=lambda: None)
++    monkeypatch.setattr(infer, "load_checkpoint", lambda *args, **kwargs: (model, None))
++
++    class Started(Exception):
++        pass
++
++    def start(*args, **kwargs):
++        raise Started
++
++    monkeypatch.setattr(infer, "infer_near_surface", start)
++
++    def run(name, datasets, resolution):
++        ct = tmp_path / f"{name}.zarr"
++        group = create_group(ct, attrs={"multiscales": [{"version": "0.4", "datasets": datasets}]}, auth=None)
++        for path in ("0", "1"):
++            group.create_array(path, shape=(16, 16, 16), chunks=(16, 16, 16), dtype=np.uint8, separator="/")[:] = 1
++        infer.main(["--checkpoint", "x", "--volume", str(ct), "--tifxyz", str(tmp_path / "surf"), "--device", "cpu",
++                    "--output-stride", "4", "--resolution", str(resolution), "--out", str(tmp_path / f"{name}-ink.zarr")])
++
++    for name, datasets in (("empty", [level("0", scale), level("1")]), ("unlisted", [level("0", scale)])):
++        with pytest.raises(ValueError, match="--resolution 1: .* level\\(s\\) 0 and not for this one"):
++            run(name, datasets, 1)
++    with pytest.raises(Started):  # the selected level is the one that counts
++        run("selected", [level("0"), level("1", scale)], 1)
++    with pytest.raises(Started):  # no transforms at all: a warning
++        run("none", [level("0"), level("1")], 1)
++
++
++def test_write_cells_refuses_a_level_without_transforms(tmp_path: Path) -> None:
++    ct = {"datasets": [{"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [2.4, 2.4, 2.4]}]}, {"path": "1"}]}
++    with pytest.raises(ValueError, match="--resolution 1"):
++        write_cells(tmp_path / "ink.zarr", np.zeros((1, 3), int), np.full((1, 8, 8, 8), 200, np.uint8),
++                    volume_shape=(32, 32, 32), stride=4, ct_multiscales=ct, resolution=1, overwrite=False)
++    assert not (tmp_path / "ink.zarr").exists()

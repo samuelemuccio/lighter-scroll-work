@@ -1,0 +1,122 @@
+From 39b180d15922b74b5598ebbeaae68d151afce2e6 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:56:08 +0100
+Subject: [PATCH 8/8] stos: check the axes and transforms of the CT before
+ near-surface inference
+
+---
+ .../src/vesuvius/ink_detection/stos/infer.py  | 34 ++++++++++++++----
+ .../tests/ink_detection/test_stos_infer.py    | 36 +++++++++++++++++--
+ 2 files changed, 61 insertions(+), 9 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/ink_detection/stos/infer.py b/vesuvius/src/vesuvius/ink_detection/stos/infer.py
+index 2a897b89..5e6961f9 100644
+--- a/vesuvius/src/vesuvius/ink_detection/stos/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/stos/infer.py
+@@ -323,17 +323,37 @@ def _halve_logits(data_u8_DHW: np.ndarray) -> np.ndarray:
+ 
+ 
+ def _level_transforms(multiscales: dict | None, resolution: int) -> list[dict]:
+-    """OME transforms of one CT level, then those of the series; none if no level declares any."""
+-    levels = {str(d.get("path")): d.get("coordinateTransformations") for d in (multiscales or {}).get("datasets", [])}
+-    if not any(levels.values()):
++    """OME transforms of one CT level, then those of the series; none if the CT declares none."""
++    multiscales = multiscales or {}
++    axes = [a.get("name") if isinstance(a, dict) else a for a in multiscales.get("axes") or "zyx"]
++    if axes != ["z", "y", "x"]:
++        raise ValueError(f"the CT has OME axes {axes}: 3D ink around a surface needs z, y, x")
++    levels = {str(d.get("path")): d.get("coordinateTransformations") for d in multiscales.get("datasets", [])}
++    series = multiscales.get("coordinateTransformations") or []
++    if not any(levels.values()) and not series:
+         return []
+     if not levels.get(str(resolution)):
+         raise ValueError(
+-            f"--resolution {resolution}: the CT declares OME transforms for level(s) "
+-            f"{', '.join(level for level, transforms in levels.items() if transforms)} and not for this one, "
+-            "so the ink cannot be placed over it"
++            f"--resolution {resolution}: the CT declares OME transforms for "
++            f"{'level(s) ' + ', '.join(k for k, v in levels.items() if v) if any(levels.values()) else 'the whole series'} "
++            "and not for this one, so the ink cannot be placed over it"
+         )
+-    return levels[str(resolution)] + multiscales.get("coordinateTransformations", [])
++    transforms = levels[str(resolution)] + series
++    for t in transforms:
++        kind = t.get("type")
++        if kind == "identity":
++            continue
++        if kind not in ("scale", "translation"):
++            raise ValueError(f"the CT has an OME transform of type {kind!r}: only scale and translation are supported")
++        values = t.get(kind)
++        if (
++            not isinstance(values, list) or len(values) != 3
++            or not all(type(v) in (int, float) and np.isfinite(v) and (v > 0 or kind == "translation") for v in values)
++        ):
++            raise ValueError(f"the CT has an OME {kind} of {values}: expected three finite{' positive' * (kind == 'scale')} numbers")
++    if all(t.get("type") != "scale" for t in levels[str(resolution)]):
++        raise ValueError(f"--resolution {resolution}: the CT declares no OME scale for this level")
++    return transforms
+ 
+ 
+ def write_cells(
+diff --git a/vesuvius/tests/ink_detection/test_stos_infer.py b/vesuvius/tests/ink_detection/test_stos_infer.py
+index 08265d94..c67cc76e 100644
+--- a/vesuvius/tests/ink_detection/test_stos_infer.py
++++ b/vesuvius/tests/ink_detection/test_stos_infer.py
+@@ -8,6 +8,7 @@ import torch
+ 
+ from vesuvius.ink_detection.stos.data import MASK_TILE, normalize_raw_ct, tile_validity
+ from vesuvius.ink_detection.stos.infer import (
++    _level_transforms,
+     _read_aligned_windows,
+     dense_window_logits,
+     infer_bbox,
+@@ -396,9 +397,9 @@ def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_pa
+ 
+     monkeypatch.setattr(infer, "infer_near_surface", start)
+ 
+-    def run(name, datasets, resolution):
++    def run(name, datasets, resolution, **series):
+         ct = tmp_path / f"{name}.zarr"
+-        group = create_group(ct, attrs={"multiscales": [{"version": "0.4", "datasets": datasets}]}, auth=None)
++        group = create_group(ct, attrs={"multiscales": [{"version": "0.4", "datasets": datasets, **series}]}, auth=None)
+         for path in ("0", "1"):
+             group.create_array(path, shape=(16, 16, 16), chunks=(16, 16, 16), dtype=np.uint8, separator="/")[:] = 1
+         infer.main(["--checkpoint", "x", "--volume", str(ct), "--tifxyz", str(tmp_path / "surf"), "--device", "cpu",
+@@ -411,6 +412,37 @@ def test_near_surface_refuses_a_level_without_transforms_before_inference(tmp_pa
+         run("selected", [level("0"), level("1", scale)], 1)
+     with pytest.raises(Started):  # no transforms at all: a warning
+         run("none", [level("0"), level("1")], 1)
++    with pytest.raises(ValueError, match="for the whole series and not for this one"):
++        run("series", [level("0"), level("1")], 1, coordinateTransformations=[scale])
++    with pytest.raises(ValueError, match="declares no OME scale for this level"):
++        run("unscaled", [level("0", {"type": "translation", "translation": [1, 1, 1]})], 0)
++
++
++@pytest.mark.parametrize(
++    ("transforms", "series", "message"),
++    [
++        ([{"type": "scale", "scale": [2.4, 2.4]}], {}, "OME scale of .* three finite positive"),
++        ([{"type": "scale", "scale": [9.6, -4, 0]}], {}, "OME scale of .* three finite positive"),
++        ([{"type": "scale", "scale": [2.4, 2.4, float("nan")]}], {}, "OME scale of .* three finite positive"),
++        ([{"type": "scale", "path": "scale"}], {}, "OME scale of None"),
++        ([{"type": "scale", "scale": [2.4] * 3}, {"type": "translation", "translation": [1, 1]}], {}, "OME translation of"),
++        ([{"type": "scale", "scale": [2.4] * 3}, {"type": "translation", "translation": [0, 0, float("inf")]}], {},
++         "OME translation of"),
++        ([{"type": "translation", "translation": [1, 1, 1]}], {}, "declares no OME scale for this level"),
++        ([{"type": "scale", "scale": [2.4] * 3}], {"coordinateTransformations": [{"type": "affine"}]}, "type 'affine'"),
++        ([{"type": "scale", "scale": [2.4] * 3}], {"axes": [{"name": a} for a in "xyz"]}, "needs z, y, x"),
++        ([], {"axes": ["c", "z", "y", "x"]}, "needs z, y, x"),
++    ],
++)
++def test_level_transforms_refuses_what_cannot_place_the_ink(transforms, series, message) -> None:
++    with pytest.raises(ValueError, match=message):
++        _level_transforms({"datasets": [{"path": "0", "coordinateTransformations": transforms}], **series}, 0)
++
++
++def test_level_transforms_accepts_negative_translations_and_named_axes() -> None:
++    transforms = [{"type": "scale", "scale": [2, 2.4, 2.4]}, {"type": "translation", "translation": [-1, 0, 0.5]}]
++    ct = {"axes": ["z", "y", "x"], "datasets": [{"path": "0", "coordinateTransformations": transforms}]}
++    assert _level_transforms(ct, 0) == transforms
+ 
+ 
+ def test_write_cells_refuses_a_level_without_transforms(tmp_path: Path) -> None:

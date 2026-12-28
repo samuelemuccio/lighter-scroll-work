@@ -1,0 +1,84 @@
+From cd55fcabb7028047241c55add723326b400f4f6f Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:00:32 +0100
+Subject: [PATCH 4/7] Processes that count take one thread for matrices, not
+ one for every core
+
+---
+ sheetwalk/numbering.py | 19 ++++++++++++++++++-
+ tests/test_parts.py    | 10 ++++++++++
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/sheetwalk/numbering.py b/sheetwalk/numbering.py
+index 2d1a519..e1035f9 100644
+--- a/sheetwalk/numbering.py
++++ b/sheetwalk/numbering.py
+@@ -19,8 +19,10 @@ numbers together they come out differently, and most of those that are wrong are
+ recounts tell what to trust, not what is right: a vote among them was worse than the first count.)
+ """
+ 
++import os
+ import zlib
+ from concurrent.futures import ProcessPoolExecutor
++from contextlib import contextmanager
+ from itertools import repeat
+ from multiprocessing import get_context
+ from typing import NamedTuple
+@@ -238,10 +240,25 @@ def find_sense(folders, axis, pool, log=print):
+     return max(share, key=share.get), dict(slabs=len(best), share=share)
+ 
+ 
++@contextmanager
++def _workers():
++    """Processes that count. None of them multiplies matrices, but as numpy is loaded its library for that takes
++    memory for a thread on every core, on Windows more than 1 GB in each process with 24 cores."""
++    key = "OPENBLAS_NUM_THREADS"
++    asked = os.environ.get(key)
++    os.environ[key] = asked or "1"
++    try:
++        with ProcessPoolExecutor(WORKERS, mp_context=get_context("spawn")) as pool:
++            yield pool
++    finally:
++        if asked is None:
++            del os.environ[key]
++
++
+ def number(scroll, out, names, recounts=RECOUNTS, log=print):
+     """Number the crossings of all shards and write the rays. Returns facts for the manifest."""
+     folders, axis = [out / name for name in names], scroll.axis
+-    with ProcessPoolExecutor(WORKERS, mp_context=get_context("spawn")) as pool:
++    with _workers() as pool:
+         found, around = find_sense(folders, axis, pool, log)
+         sense = scroll.facts.get("sense") or found
+         if sense != found and around["share"][found] > CLEAR:
+diff --git a/tests/test_parts.py b/tests/test_parts.py
+index dd76b17..e40b272 100644
+--- a/tests/test_parts.py
++++ b/tests/test_parts.py
+@@ -1,6 +1,7 @@
+ """The parts whose right answer is known: cuts, solver, axis, orientation, store."""
+ 
+ import json
++import os
+ 
+ import numpy as np
+ import pytest
+@@ -78,6 +79,15 @@ def test_links_stay_bundled_when_clusters_are_joined(seed):
+         assert one[order].tobytes() == other.tobytes()
+ 
+ 
++@pytest.mark.parametrize("asked", (None, "3"))
++def test_processes_that_count_take_one_thread_for_matrices(monkeypatch, asked):
++    key = "OPENBLAS_NUM_THREADS"
++    monkeypatch.setenv(key, asked) if asked else monkeypatch.delenv(key, raising=False)
++    with numbering._workers() as pool:
++        assert pool.submit(os.getenv, key).result() == (asked or "1")
++    assert os.environ.get(key) == asked
++
++
+ def test_only_pairs_with_an_earlier_ray_are_looked_for():
+     rng = np.random.default_rng(3)
+     length = rng.integers(1, 6, 400)
+-- 
+2.55.0.windows.1
+

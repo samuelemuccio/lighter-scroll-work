@@ -1,0 +1,521 @@
+From 500a1c835bc7c9026bba32fc2e6280fa389ce619 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 17:34:10 +0100
+Subject: [PATCH 2/2] VC3D: store why a growth ended and report whether it was
+ saved
+
+---
+ .../apps/VC3D/SurfacePanelStoreTest.inc       | 130 ++++++++++++++++++
+ .../VC3D/agent_bridge/AgentBridgeJobs.cpp     |  13 +-
+ .../apps/VC3D/agent_bridge/SPEC.md            |   4 +
+ .../VC3D/segmentation/SegmentationModule.cpp  |   1 +
+ .../VC3D/segmentation/SegmentationModule.hpp  |   1 +
+ .../VC3D/segmentation/SurfaceGridEdit.cpp     |   4 +
+ .../VC3D/segmentation/SurfaceGridEdit.hpp     |   3 +-
+ .../VC3D/segmentation/SurfaceStoreEdit.cpp    |   7 +-
+ .../growth/SegmentationGrower.cpp             |  40 ++++--
+ .../growth/SegmentationGrower.hpp             |  12 +-
+ .../apps/VC3D/test/test_surface_catalog.cpp   |   8 ++
+ .../core/test/test_merger_sheet_lock.cpp      |   1 +
+ .../vc3d-mcp/vc3d_mcp/tools/segmentation.py   |   4 +
+ 13 files changed, 206 insertions(+), 22 deletions(-)
+
+diff --git a/volume-cartographer/apps/VC3D/SurfacePanelStoreTest.inc b/volume-cartographer/apps/VC3D/SurfacePanelStoreTest.inc
+index a7d77194..e87854d3 100644
+--- a/volume-cartographer/apps/VC3D/SurfacePanelStoreTest.inc
++++ b/volume-cartographer/apps/VC3D/SurfacePanelStoreTest.inc
+@@ -1,6 +1,12 @@
+ #include <QApplication>
+ #include "segmentation/SegmentationModule.hpp"
+ #include "segmentation/SurfaceStoreEdit.hpp"
++#include "segmentation/tools/SegmentationEditManager.hpp"
++#include "segmentation/SegmentationWidget.hpp"
++#include "segmentation/growth/SegmentationGrower.hpp"
++#include "support/TracerGeneration.hpp"
++#include <QThreadPool>
++#include <atomic>
+ #include <QElapsedTimer>
+ #include <QTemporaryDir>
+ #include <QThread>
+@@ -36,6 +42,129 @@ void openStoreAsProject(CState& state, const QString& path, const QString& autho
+         vc::project::ProjectDocument::create(projectPath, "test", path.toStdString(), false);
+     state.setVpkg(VolumePkg::open(projectPath));
+ }
++
++// Stop in the middle of a growth, then the save and a reopen through the catalog: directly, from an edit
++// session (the autosave writes it), and with a store that refuses the save.
++void checkStoppedGrowthIsKept(const std::filesystem::path& dir)
++{
++    using namespace vc::objects;
++    auto require = [](bool value, const char* message) { if (!value) throw std::runtime_error(message); };
++    auto pump = [&](const std::function<bool()>& done, const char* message) {
++        QElapsedTimer timer; timer.start();
++        while (!done() && timer.elapsed() < 20000) {
++            QApplication::processEvents();
++            QThread::msleep(1);
++        }
++        require(done(), message);
++    };
++    // Without normal grids the tracer extends the plane.
++    const auto volume = vc3d::test::createVolume(dir / "growth.zarr",
++                                                 {.shapeZYX = {256, 256, 256}, .chunkShapeZYX = {64, 64, 64}});
++    const auto path = dir / "growth.vcobj";
++    OpenOptions options; options.author = "stopped-growth-test";
++    { auto created = ObjectStore::create(path, options); }
++    CState state;
++    openStoreAsProject(state, QString::fromStdString(path.string()), "stopped-growth-test");
++    const auto attachment = *state.storeFor("surface");
++    cv::Mat_<cv::Vec3f> points(4, 4);
++    for (int r = 0; r < 4; ++r)
++        for (int c = 0; c < 4; ++c) points(r, c) = {100.f + 16.f * c, 100.f + 16.f * r, 128.f};
++    QuadSurface seed(points, {1.f / 16.f, 1.f / 16.f});
++    const auto uuid = util::newUuid();
++    {
++        auto request = state.objectStoreSession()->newRequest(attachment);
++        request.expectedObjects = {{uuid, std::nullopt}};
++        request.operations = createSurfaceOperations(uuid, "seed", {}, volumeCoordinates(volume->id(), 1),
++                                                     {"stopped-growth-test"}, seed.meta, quad_surface_geometry(seed));
++        state.objectStoreSession()->submit(attachment, request);
++    }
++    auto reopen = [&] { return SurfaceCatalog::open(state.objectStoreSession(), attachment, {volume->id()}, uuid); };
++    const auto opened = reopen();
++    auto& kept = *opened.surface;
++
++    QString status;
++    std::optional<SegmentationGrower::Outcome> outcome;
++    bool autosaved = false;
++    SegmentationWidget widget;
++    SegmentationEditManager edits;
++    SegmentationModule module(&widget, &edits, nullptr, nullptr, &state, nullptr, false);
++    module.setStorePinResolver([&](const QuadSurface*) -> std::optional<SegmentationModule::StoreOrigin> {
++        return SegmentationModule::StoreOrigin{opened.pin, opened.view};
++    });
++    state.setSurface("segmentation", opened.surface, false, false);
++    SegmentationGrower::UiCallbacks callbacks;
++    callbacks.showStatus = [&](const QString& text, int) { status = text; };
++    SegmentationGrower grower({&module, &widget, &state, nullptr}, callbacks);
++    QObject::connect(&module, &SegmentationModule::statusMessageRequested, &module,
++                     [&](const QString& text, int) { status = text; });
++    QObject::connect(&module, &SegmentationModule::autosaveCompleted, &module, [&](bool ok) { autosaved = ok; });
++    QObject::connect(&module, &SegmentationModule::growthInProgressChanged, &module,
++                     [&](bool running) { if (!running) outcome = grower.outcome(); });
++
++    // The tracer waits inside its second generation until Stop has been pressed on this thread.
++    auto growAndStop = [&] {
++        outcome.reset();
++        std::atomic<bool> inside{false}, resume{false};
++        const vc::test::OnTracerGeneration second(2, [&] {
++            inside = true;
++            while (!resume) QThread::msleep(1);
++        });
++        // Also when a check below throws: the worker uses the locals above.
++        struct Release {
++            std::atomic<bool>& resume;
++            ~Release() { resume = true; QThreadPool::globalInstance()->waitForDone(); }
++        } release{resume};
++        SegmentationGrower::VolumeContext context;
++        context.activeVolume = volume;
++        context.activeVolumeId = volume->id();
++        require(grower.start(context, SegmentationGrowthMethod::Tracer, SegmentationGrowthDirection::All, 4, false),
++                "the growth starts");
++        pump([&] { return inside.load(); }, "the growth reaches its second generation");
++        require(grower.requestStop(), "a running growth can be stopped");
++        resume = true;
++        pump([&] { return outcome.has_value(); }, "the stopped growth ends");
++        require(status == outcome->message, "the outcome carries the last status");
++    };
++    auto cells = [](QuadSurface& surface) { return cv::countNonZero(surface.channel("mask", SURF_CHANNEL_NORESIZE)); };
++    auto equal = [](const cv::Mat& a, const cv::Mat& b) {
++        return !a.empty() && a.size() == b.size() && a.type() == b.type() && cv::norm(a, b, cv::NORM_INF) == 0;
++    };
++    auto requireStored = [&] {
++        const auto stored = reopen();
++        require(equal(*stored.surface->rawPointsPtr(), *kept.rawPointsPtr()), "the grid reopens as it was grown");
++        for (const char* name : {"mask", "generations"})
++            require(equal(stored.surface->channel(name, SURF_CHANNEL_NORESIZE), kept.channel(name, SURF_CHANNEL_NORESIZE)),
++                    "the mask and the generations reopen as they were grown");
++        require(stored.surface->meta.value("stop_reason", std::string()) == "stopped", "the stop reason is stored");
++    };
++
++    growAndStop();
++    require(outcome->ok && !outcome->savePending && status.contains("Growth stopped after 1 of 4"),
++            "a stopped growth without an edit session is saved");
++    const int first = cells(kept);
++    require(first > 16, "a stopped growth keeps what it has grown");
++    requireStored();
++
++    require(module.beginEditingSession(opened.surface), "the grown surface can be edited");
++    growAndStop();
++    require(outcome->ok && outcome->savePending && status.contains("not saved yet"),
++            "a growth in an edit session says that its save is pending");
++    require(cells(*reopen().surface) == first, "and it is not stored yet");
++    module.flushAutosave();
++    pump([&] { return autosaved; }, "the autosave writes the stopped growth");
++    const int second = cells(kept);
++    require(second > first, "the second growth added points");
++    requireStored();
++    module.endEditingSession();
++
++    // Someone else changes the stored object, so the store refuses the next save.
++    state.objectStoreSession()->editRecords(attachment, {uuid}, [](ObjectRecord& record) { record.name = "renamed"; });
++    growAndStop();
++    require(!outcome->ok && !outcome->savePending && status.contains("not saved"),
++            "a refused save is a failed growth, and the last status says so");
++    require(cells(kept) > second && cells(*reopen().surface) == second, "the stored surface is the one saved before");
++    state.closeProject();
++}
+ }
+ int runSurfacePanelStoreTests()
+ {
+@@ -252,6 +381,7 @@ int runSurfacePanelStoreTests()
+         require(related->topLevelItemCount() == 2 && !related->findItems("scan-b", Qt::MatchExactly).isEmpty(),
+                 "a committed registration appears in the Transforms dock");
+         state.closeProject();
++        checkStoppedGrowthIsKept(fs::path(dir.path().toStdString()));
+         std::cerr << "surface panel store tests passed\n";
+         return 0;
+     } catch (const std::exception& error) {
+diff --git a/volume-cartographer/apps/VC3D/agent_bridge/AgentBridgeJobs.cpp b/volume-cartographer/apps/VC3D/agent_bridge/AgentBridgeJobs.cpp
+index aa2e0769..71cb7351 100644
+--- a/volume-cartographer/apps/VC3D/agent_bridge/AgentBridgeJobs.cpp
++++ b/volume-cartographer/apps/VC3D/agent_bridge/AgentBridgeJobs.cpp
+@@ -483,9 +483,16 @@ void AgentBridgeServer::handleGrowthStatusChanged(bool running)
+         if (!_activeJobs.contains(QStringLiteral("growth")))
+             beginJob(QStringLiteral("growth"), QStringLiteral("growth.external"),
+                      QStringLiteral("Segmentation growth started"), /*broadcastStart=*/true);
+-    } else if (_activeJobs.contains(QStringLiteral("growth"))) {
+-        finishJob(QStringLiteral("growth"), true,
+-                  QStringLiteral("Segmentation growth finished"), QString());
++    } else if (auto it = _activeJobs.find(QStringLiteral("growth")); it != _activeJobs.end()) {
++        // Without an outcome it was a manual extension, which reports its own result.
++        const auto outcome = _window && _window->_segmentationGrower ? _window->_segmentationGrower->outcome()
++                                                                     : std::nullopt;
++        if (outcome && outcome->ok)
++            it->resultJson.insert(QStringLiteral("savePending"), outcome->savePending);
++        finishJob(QStringLiteral("growth"), !outcome || outcome->ok,
++                  outcome && !outcome->message.isEmpty() ? outcome->message
++                                                         : QStringLiteral("Segmentation growth finished"),
++                  QString());
+     }
+ }
+ 
+diff --git a/volume-cartographer/apps/VC3D/agent_bridge/SPEC.md b/volume-cartographer/apps/VC3D/agent_bridge/SPEC.md
+index f436b8fb..64dec927 100644
+--- a/volume-cartographer/apps/VC3D/agent_bridge/SPEC.md
++++ b/volume-cartographer/apps/VC3D/agent_bridge/SPEC.md
+@@ -388,6 +388,10 @@ surface's store UUID. Methods on segments need an open project and volume (-3200
+ - Editing must have an active materialized segment.
+ - `segmentation.grow` accepts tracer and corrections growth.
+   Manual add is an editing mode, not a growth method.
++- A `growth` job fails when the growth fails or the store refuses the grown
++  surface. When it succeeds, `result.savePending` true means that the surface
++  is on screen and the next autosave writes it: `segmentation.save` writes it
++  now and reports how that went.
+ - Explicit save returns `jobId:null` when nothing is dirty; otherwise it
+   creates an `autosave` job completed by the real save signal.
+ - Manual-add begin/finish, line mode, interpolation, undo, correction point
+diff --git a/volume-cartographer/apps/VC3D/segmentation/SegmentationModule.cpp b/volume-cartographer/apps/VC3D/segmentation/SegmentationModule.cpp
+index 59f8a2a7..924b1450 100644
+--- a/volume-cartographer/apps/VC3D/segmentation/SegmentationModule.cpp
++++ b/volume-cartographer/apps/VC3D/segmentation/SegmentationModule.cpp
+@@ -2616,6 +2616,7 @@ SegmentationModule::AutosaveStatus SegmentationModule::autosaveStatus() const
+     status.pending = _autosaveState.pending();
+     status.saveInProgress = _autosaveState.saveInProgress();
+     status.dirtyAfterSave = _autosaveState.dirtyAfterSave();
++    status.failed = _autosaveState.failureNotified();
+     return status;
+ }
+ 
+diff --git a/volume-cartographer/apps/VC3D/segmentation/SegmentationModule.hpp b/volume-cartographer/apps/VC3D/segmentation/SegmentationModule.hpp
+index 005895c7..cbb3359f 100644
+--- a/volume-cartographer/apps/VC3D/segmentation/SegmentationModule.hpp
++++ b/volume-cartographer/apps/VC3D/segmentation/SegmentationModule.hpp
+@@ -233,6 +233,7 @@ public:
+         bool pending{false};        // a deferred save is queued (edits not yet on disk)
+         bool saveInProgress{false}; // a QtConcurrent save is currently running
+         bool dirtyAfterSave{false}; // more edits arrived while a save was in flight
++        bool failed{false};         // the last save failed and nothing was queued since
+     };
+     // Force the pending autosave to run immediately; no-op when nothing is pending, marks
+     // dirty (follow-up save) when one is already in flight.
+diff --git a/volume-cartographer/apps/VC3D/segmentation/SurfaceGridEdit.cpp b/volume-cartographer/apps/VC3D/segmentation/SurfaceGridEdit.cpp
+index 2138f0cc..18475bf7 100644
+--- a/volume-cartographer/apps/VC3D/segmentation/SurfaceGridEdit.cpp
++++ b/volume-cartographer/apps/VC3D/segmentation/SurfaceGridEdit.cpp
+@@ -301,6 +301,10 @@ void applyGrowthChannels(QuadSurface& surface, QuadSurface& result)
+         surface.meta[INPAINT_SUPPORT_CHANNEL] = *summary;
+     else
+         surface.meta.erase(INPAINT_SUPPORT_CHANNEL);
++    if (const auto reason = result.meta.find("stop_reason"); reason != result.meta.end())
++        surface.meta["stop_reason"] = *reason;
++    else
++        surface.meta.erase("stop_reason");
+ }
+ 
+ bool clearInpaintSupport(QuadSurface& surface, std::vector<VertexDelta>& deltas)
+diff --git a/volume-cartographer/apps/VC3D/segmentation/SurfaceGridEdit.hpp b/volume-cartographer/apps/VC3D/segmentation/SurfaceGridEdit.hpp
+index 0191e58d..5de32f0f 100644
+--- a/volume-cartographer/apps/VC3D/segmentation/SurfaceGridEdit.hpp
++++ b/volume-cartographer/apps/VC3D/segmentation/SurfaceGridEdit.hpp
+@@ -43,7 +43,8 @@ bool restoreRepairedVertices(QuadSurface& surface, const std::vector<VertexDelta
+ // result when it carries them for this grid (an Inpaint run, or an Undo
+ // snapshot that held them); otherwise flags the surface had no longer describe
+ // its geometry and are replaced by an empty raster, so the next save stores
+-// that rather than inheriting the old one.
++// that rather than inheriting the old one. The meta's stop_reason follows the
++// result in the same way.
+ void applyGrowthChannels(QuadSurface& surface, QuadSurface& result);
+ 
+ // Clears tracer inpaint's support flag on edited vertices, whose geometry no
+diff --git a/volume-cartographer/apps/VC3D/segmentation/SurfaceStoreEdit.cpp b/volume-cartographer/apps/VC3D/segmentation/SurfaceStoreEdit.cpp
+index 6f54fd83..cfd6a1ff 100644
+--- a/volume-cartographer/apps/VC3D/segmentation/SurfaceStoreEdit.cpp
++++ b/volume-cartographer/apps/VC3D/segmentation/SurfaceStoreEdit.cpp
+@@ -192,9 +192,10 @@ void SurfaceStoreEdit::save(QuadSurface& surface, const cv::Rect& rect, const st
+                 request.operations.push_back(std::move(*edit));
+         }
+         // Surface meta VC3D computes and keeps with the channels it describes:
+-        // tracer inpaint's summary of its support flags. Written when it differs
+-        // from the stored value, and cleared when the surface dropped it.
+-        for (const char* key : {INPAINT_SUPPORT_CHANNEL}) {
++        // tracer inpaint's summary of its support flags, and why the last growth
++        // ended. Written when it differs from the stored value, and cleared when
++        // the surface dropped it.
++        for (const char* key : {INPAINT_SUPPORT_CHANNEL, "stop_reason"}) {
+             const auto current = reader.currentObject(_uuid);
+             const auto stored = current && !current->record.meta.empty()
+                                     ? nlohmann::json::parse(current->record.meta, nullptr, false)
+diff --git a/volume-cartographer/apps/VC3D/segmentation/growth/SegmentationGrower.cpp b/volume-cartographer/apps/VC3D/segmentation/growth/SegmentationGrower.cpp
+index e56eea2c..171663b5 100644
+--- a/volume-cartographer/apps/VC3D/segmentation/growth/SegmentationGrower.cpp
++++ b/volume-cartographer/apps/VC3D/segmentation/growth/SegmentationGrower.cpp
+@@ -701,7 +701,9 @@ bool SegmentationGrower::start(const VolumeContext& volumeContext,
+         _context.widget->setGrowthStoppable(true);
+         _progressTimer.disconnect(this);
+         connect(&_progressTimer, &QTimer::timeout, this, [this, steps = request.steps]() {
+-            if (!_control || _control->state != TracerControl::State::Running || !_callbacks.showStatus) {
++            // A failed autosave keeps its message on the status bar.
++            if (!_control || _control->state != TracerControl::State::Running || !_callbacks.showStatus ||
++                _context.module->autosaveStatus().failed) {
+                 return;
+             }
+             _callbacks.showStatus(tr("Growing surface: %1 of %2 steps done").arg(_control->generations_done.load()).arg(steps), 0);
+@@ -769,16 +771,18 @@ bool SegmentationGrower::requestStop()
+     return true;
+ }
+ 
+-void SegmentationGrower::finalize(bool ok)
++void SegmentationGrower::finalize(bool ok, const QString& message, bool savePending)
+ {
+     _progressTimer.stop();
+     _control.reset();
+     if (_context.widget) {
+         _context.widget->setGrowthStoppable(false);
+     }
++    _outcome = Outcome{ok, savePending, message};
+     if (_context.module) {
+         _context.module->setGrowthInProgress(false);
+     }
++    _outcome.reset();
+     _running = false;
+     _activeRequest.reset();
+ }
+@@ -966,7 +970,7 @@ bool SegmentationGrower::startCopyWithNt(const VolumeContext& volumeContext)
+ void SegmentationGrower::onFutureFinished()
+ {
+     if (!_watcher) {
+-        finalize(false);
++        finalize(false, {});
+         return;
+     }
+ 
+@@ -974,11 +978,13 @@ void SegmentationGrower::onFutureFinished()
+     _watcher.reset();
+ 
+     if (!_activeRequest) {
+-        finalize(false);
++        finalize(false, {});
+         return;
+     }
+ 
++    QString lastStatus;
+     auto showStatus = [&](const QString& text, int timeout) {
++        lastStatus = text;
+         if (_callbacks.showStatus) {
+             _callbacks.showStatus(text, timeout);
+         }
+@@ -990,7 +996,7 @@ void SegmentationGrower::onFutureFinished()
+     if (!result.error.isEmpty()) {
+         qCInfo(lcSegGrowth) << "Tracer growth error" << result.error;
+         showStatus(result.error, kStatusLong);
+-        finalize(false);
++        finalize(false, lastStatus);
+         return;
+     }
+ 
+@@ -998,21 +1004,21 @@ void SegmentationGrower::onFutureFinished()
+         // The service created the surfaces; they reach the panel through commit events.
+         if (result.createdSurfaces.size() != 2) {
+             showStatus(tr("Displacement copy did not produce front/back outputs."), kStatusLong);
+-            finalize(false);
++            finalize(false, lastStatus);
+             return;
+         }
+         showStatus(tr("Displacement copy created surfaces %1 (front) and %2 (back).")
+                        .arg(QString::fromStdString(result.createdSurfaces[0]),
+                             QString::fromStdString(result.createdSurfaces[1])),
+                    kStatusLong);
+-        finalize(true);
++        finalize(true, lastStatus);
+         return;
+     }
+ 
+     if (!result.surface) {
+         qCInfo(lcSegGrowth) << "Tracer growth returned null surface";
+         showStatus(tr("Tracer growth did not return a surface."), kStatusMedium);
+-        finalize(false);
++        finalize(false, lastStatus);
+         return;
+     }
+ 
+@@ -1023,7 +1029,7 @@ void SegmentationGrower::onFutureFinished()
+                        ? tr("Manual Add tracer preview updated.")
+                        : tr("Manual Add tracer preview update failed."),
+                    ok ? kStatusShort : kStatusLong);
+-        finalize(ok);
++        finalize(ok, lastStatus);
+         return;
+     }
+ 
+@@ -1125,11 +1131,10 @@ void SegmentationGrower::onFutureFinished()
+         _context.module->publishEditDraft();
+     }
+ 
++    bool saved = true;
+     if (!sessionActive) {
+         if (surfaceToPersist && _context.module) {
+-            if (!_context.module->saveSurface(surfaceToPersist)) {
+-                showStatus(tr("Failed to save the grown segmentation to the object store."), kStatusLong);
+-            }
++            saved = _context.module->saveSurface(surfaceToPersist);
+         }
+     } else if (_context.module) {
+         _context.module->requestAutosaveFromGrowth();
+@@ -1247,8 +1252,12 @@ void SegmentationGrower::onFutureFinished()
+     qCInfo(lcSegGrowth) << "Tracer growth completed successfully";
+     delete result.surface;
+ 
++    // In an edit session the growth is written by the next autosave.
++    const bool savePending = sessionActive && _context.module->autosaveStatus().pending;
+     QString message;
+-    if (!correctionsSaved) {
++    if (!saved) {
++        message = tr("Growth ended, but the object store refused the grown surface: it is only on screen, not saved.");
++    } else if (!correctionsSaved) {
+         message = tr("Growth completed, but corrections were not saved; pending corrections were kept.");
+     } else if (inpaintSupportSummary) {
+         // Ahead of the worker's generic message, which every tracer run sets.
+@@ -1266,7 +1275,10 @@ void SegmentationGrower::onFutureFinished()
+     } else {
+         message = tr("Tracer growth complete.");
+     }
++    if (savePending) {
++        message += tr(" (not saved yet)");
++    }
+     showStatus(message, kStatusLong);
+ 
+-    finalize(true);
++    finalize(saved, lastStatus, savePending);
+ }
+diff --git a/volume-cartographer/apps/VC3D/segmentation/growth/SegmentationGrower.hpp b/volume-cartographer/apps/VC3D/segmentation/growth/SegmentationGrower.hpp
+index 30b99d15..2547fd51 100644
+--- a/volume-cartographer/apps/VC3D/segmentation/growth/SegmentationGrower.hpp
++++ b/volume-cartographer/apps/VC3D/segmentation/growth/SegmentationGrower.hpp
+@@ -81,6 +81,15 @@ public:
+     // Ends a running tracer growth and keeps what it has grown. False when nothing that can be stopped is running.
+     bool requestStop();
+ 
++    // How a growth ended. Set only while the module announces that end (growthInProgressChanged(false)).
++    struct Outcome
++    {
++        bool ok{false};          // grown, and not refused by the store
++        bool savePending{false}; // an edit session holds it: the next autosave writes it
++        QString message;         // the last status shown
++    };
++    const std::optional<Outcome>& outcome() const { return _outcome; }
++
+ private:
+     struct ActiveRequest
+     {
+@@ -101,7 +110,7 @@ private:
+         SegmentationCorrectionsPayload corrections;
+     };
+ 
+-    void finalize(bool ok);
++    void finalize(bool ok, const QString& message, bool savePending = false);
+     void onFutureFinished();
+ 
+     Context _context;
+@@ -112,5 +121,6 @@ private:
+     std::optional<ActiveRequest> _activeRequest;
+     // Set only while a growth that can be stopped is running.
+     std::shared_ptr<TracerControl> _control;
++    std::optional<Outcome> _outcome;
+     QTimer _progressTimer;
+ };
+diff --git a/volume-cartographer/apps/VC3D/test/test_surface_catalog.cpp b/volume-cartographer/apps/VC3D/test/test_surface_catalog.cpp
+index d98948cc..e7a1d678 100644
+--- a/volume-cartographer/apps/VC3D/test/test_surface_catalog.cpp
++++ b/volume-cartographer/apps/VC3D/test/test_surface_catalog.cpp
+@@ -593,6 +593,7 @@ void checkInpaintSupportFollowsGeometry(const fs::path& directory)
+     grownPoints(3, 1) = {1.f, 3.f, 10.f};
+     QuadSurface grown(grownPoints, {1.f, 1.f});
+     grown.setChannel("mask", grown.validMask());
++    grown.meta["stop_reason"] = "stopped";
+     *regrown.surface->rawPointsPtr() = grown.rawPoints().clone();
+     regrown.surface->invalidateCache();
+     segmentation::applyGrowthChannels(*regrown.surface, grown);
+@@ -607,6 +608,13 @@ void checkInpaintSupportFollowsGeometry(const fs::path& directory)
+             "regrowth replaces the stored flags");
+     require(!storedMeta.contains(INPAINT_SUPPORT_CHANNEL) || storedMeta.at(INPAINT_SUPPORT_CHANNEL).is_null(),
+             "regrowth drops the stored summary");
++    require(storedMeta.value("stop_reason", std::string()) == "stopped", "the reason a growth ended is stored");
++    QuadSurface unexplained(grownPoints.clone(), {1.f, 1.f});
++    segmentation::applyGrowthChannels(*regrowSnapshot, unexplained);
++    regrowEdit.save(*regrowSnapshot, {0, 0, 3, 4}, regrowSnapshot->channelNames());
++    (void)reopenFlags(&storedMeta);
++    require(!storedMeta.contains("stop_reason") || storedMeta.at("stop_reason").is_null(),
++            "a result without a reason clears the stored one");
+ 
+     // A resize of a surface with stored, unloaded flags pads them with the grid and saves.
+     auto resized = SurfaceCatalog::open(session, attachment, {"vol", 1}, record.uuid);
+diff --git a/volume-cartographer/core/test/test_merger_sheet_lock.cpp b/volume-cartographer/core/test/test_merger_sheet_lock.cpp
+index abb22597..760120d8 100644
+--- a/volume-cartographer/core/test/test_merger_sheet_lock.cpp
++++ b/volume-cartographer/core/test/test_merger_sheet_lock.cpp
+@@ -14,6 +14,7 @@
+ #include "vc_reader/zarr.hpp"
+ #include "support/TracerGeneration.hpp"
+ 
++#include <opencv2/core.hpp>
+ #include <nlohmann/json.hpp>
+ 
+ #ifdef _OPENMP
+diff --git a/volume-cartographer/tools/vc3d-mcp/vc3d_mcp/tools/segmentation.py b/volume-cartographer/tools/vc3d-mcp/vc3d_mcp/tools/segmentation.py
+index c9495ee2..abd7fece 100644
+--- a/volume-cartographer/tools/vc3d-mcp/vc3d_mcp/tools/segmentation.py
++++ b/volume-cartographer/tools/vc3d-mcp/vc3d_mcp/tools/segmentation.py
+@@ -124,6 +124,10 @@ async def vc3d_grow_segment(
+     wait: if true (MCP-server-side only, not part of the underlying RPC),
+     block until the job finishes (30-minute cap) and return the terminal
+     job.status inline instead of just the jobId.
++
++    The job fails when the growth fails or the store refuses the surface. A
++    succeeded job with result.savePending=true is grown but not written yet:
++    vc3d_save_segment writes it and reports the outcome.
+     """
+     result = await _call(
+         "segmentation.grow",
+-- 
+2.55.0.windows.1
+

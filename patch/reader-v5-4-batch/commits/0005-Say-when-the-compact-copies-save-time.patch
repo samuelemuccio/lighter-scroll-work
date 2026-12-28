@@ -1,0 +1,25 @@
+From d92a0441ca0d0a3c754d6af2679254b6799ef136 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:29:46 +0100
+Subject: [PATCH 5/6] Say when the compact copies save time
+
+---
+ README.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/README.md b/README.md
+index 91ab1fe..40ed3a1 100644
+--- a/README.md
++++ b/README.md
+@@ -74,7 +74,7 @@ reader-v5 read-tifxyz --tifxyz my_segment/ --zarr https://.../scan.zarr --ckpt r
+   `volcomp-zarr` package from [volume-compressor](https://github.com/SuperOptimizer/volume-compressor/tree/HEAD/python).
+ - **Smaller downloads:** the public bucket also holds lossless copies of the scans, named like the scan with
+   `-fast-q1-c64-v0.3.2.vcd3d.zarr` at the end. They need Python 3.12 or newer and `pip install "vc-delta3d[zarr]"`, and give the same layers with a quarter
+-  to a sixth of the download. Some new scans exist only in this form.
++  to a sixth of the download. They save time on a home line and cost a little on a very fast one. Some new scans exist only in this form.
+ - **The original network:** on an NVIDIA GPU the commands run it with faster kernels, and a grey level can round differently. `--plain`
+   runs it as it was published.
+ - **Layer order:** V5 finds it by itself. When it is not sure it saves both readings, so you can keep the one that shows letters.
+-- 
+2.55.0.windows.1
+

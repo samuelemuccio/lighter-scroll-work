@@ -1,0 +1,117 @@
+From 92470c33569ff3bb3ae8bdec446c3416634f8de7 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 21:46:35 +0100
+Subject: [PATCH 5/6] Read 3 tiles at once instead of 6
+
+On one 9.4 um page of 49.7 million pixels PyTorch reserves 1,042 MiB instead of 1,804 and the reading takes 1.7 s more, 50.8 instead of 49.1. The map moves by at most 1 grey level of 255. The default now lives in one place, and --batch-size has a help text.
+---
+ README.md              |  3 ++-
+ src/reader_v5/cli.py   |  4 ++--
+ src/reader_v5/infer.py |  5 +++--
+ tests/test_reader.py   | 15 ++++++++++++++-
+ 4 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/README.md b/README.md
+index f57c2e0..0355711 100644
+--- a/README.md
++++ b/README.md
+@@ -51,7 +51,8 @@ hf download domenicor046/reader-v5 reader-v5.pt --local-dir .
+ ```
+ 
+ For the GPU, install the CUDA build of [PyTorch](https://pytorch.org/get-started/locally/) first (on Windows plain `pip` brings the
+-CPU build). A GPU with 8 GB is enough; with `--batch-size 2` it also runs on 4 GB.
++CPU build). It reads 3 tiles at once and PyTorch then reserves about 1 GB on the card. `--batch-size 2` takes
++about 0.8 GB and a little more time.
+ 
+ Read a surface volume you already rendered:
+ 
+diff --git a/src/reader_v5/cli.py b/src/reader_v5/cli.py
+index 5e93282..25a89a0 100644
+--- a/src/reader_v5/cli.py
++++ b/src/reader_v5/cli.py
+@@ -14,7 +14,7 @@ import tifffile
+ import torch
+ import zarr
+ 
+-from .infer import find_direction, read_slab
++from .infer import BATCH, find_direction, read_slab
+ from .network import LAYERS, load_reader
+ 
+ BASE_UM = 8.64
+@@ -254,7 +254,7 @@ def main(argv: list[str] | None = None) -> None:
+         p.add_argument("--passes", type=int, default=1, choices=[1, 4, 8], help="also read turned and mirrored copies")
+         p.add_argument("--overlap", type=float, default=0.5)
+         p.add_argument("--plain", action="store_true", help="read with the network as it was published, without the faster CUDA kernels")
+-        p.add_argument("--batch-size", type=int, default=6)
++        p.add_argument("--batch-size", type=int, default=BATCH, help=f"tiles read at once; fewer need less card memory, 1 is much slower (default: {BATCH})")
+         p.add_argument("--device", help="cuda or cpu (default: the GPU when PyTorch sees one)")
+         p.add_argument("--save-offset", action="store_true", help="also save the auto-focus offset map, in layers of the volume (read-sv) or voxels of the scan (read-tifxyz)")
+     args = ap.parse_args(argv)
+diff --git a/src/reader_v5/infer.py b/src/reader_v5/infer.py
+index 63e9881..1a14191 100644
+--- a/src/reader_v5/infer.py
++++ b/src/reader_v5/infer.py
+@@ -10,6 +10,7 @@ import torch
+ from .network import LAYERS, ReaderV5
+ 
+ TILE = 384
++BATCH = 3      # tiles read at once; 6 is a few percent faster and takes 1.7 times the card memory
+ 
+ 
+ def _scaling(patch: np.ndarray) -> tuple:
+@@ -129,7 +130,7 @@ def _read_once(model: ReaderV5, stack: np.ndarray, overlap: float, batch_size: i
+ 
+ 
+ def read_slab(model: ReaderV5, stack: np.ndarray, *, reverse: bool = False, passes: int = 1, overlap: float = 0.5,
+-              batch_size: int = 6, device: str = "cuda") -> tuple[np.ndarray, np.ndarray]:
++              batch_size: int = BATCH, device: str = "cuda") -> tuple[np.ndarray, np.ndarray]:
+     """Read a (layers, H, W) stack. Returns the ink map (0 to 1) and the focus offset in layers.
+ 
+     passes=4 or 8 also reads turned and mirrored copies and keeps the consensus.
+@@ -149,7 +150,7 @@ def read_slab(model: ReaderV5, stack: np.ndarray, *, reverse: bool = False, pass
+ 
+ 
+ @torch.inference_mode()
+-def find_direction(model: ReaderV5, stack: np.ndarray, *, samples: int = 12, batch_size: int = 6, device: str = "cuda") -> tuple[bool, float, float]:
++def find_direction(model: ReaderV5, stack: np.ndarray, *, samples: int = 12, batch_size: int = BATCH, device: str = "cuda") -> tuple[bool, float, float]:
+     """Which way round to read the layers. Returns (reverse, score forward, score reverse) from a few tiles across the page."""
+     s = centre_layers(stack)
+     pad = ((0, 0), (0, max(0, TILE - s.shape[1])), (0, max(0, TILE - s.shape[2])))
+diff --git a/tests/test_reader.py b/tests/test_reader.py
+index 6632a40..cf9ba3f 100644
+--- a/tests/test_reader.py
++++ b/tests/test_reader.py
+@@ -1,4 +1,5 @@
+ """Fast checks on the CPU, without the checkpoint."""
++import inspect
+ import json
+ 
+ import numpy as np
+@@ -7,7 +8,7 @@ import tifffile
+ import torch
+ import zarr
+ 
+-from reader_v5 import cli
++from reader_v5 import cli, infer
+ from reader_v5.infer import centre_layers, normalise
+ from reader_v5.network import LAYERS, AutoFocus, ReaderV5
+ 
+@@ -249,3 +250,15 @@ def test_the_layer_order_is_found_in_batches_of_the_chosen_size(monkeypatch, siz
+     got = infer.find_direction(Model(), stack, batch_size=size, device="cpu")
+     assert max(seen) <= size and sum(seen) == 18
+     assert got == pytest.approx(infer.find_direction(Model(), stack, batch_size=100, device="cpu"))
++
++
++def test_every_way_in_reads_the_same_number_of_tiles_at_once(monkeypatch):
++    """The command line and the Python function share one default."""
++    seen = []
++    for name in ("read_sv", "read_tifxyz"):
++        monkeypatch.setattr(cli, name, lambda args: seen.append(args.batch_size))
++    for cmd in (["read-sv", "--sv", "s"], ["read-tifxyz", "--tifxyz", "t", "--zarr", "z"]):
++        cli.main([*cmd, "--ckpt", "c", "--out", "o", "--device", "cpu"])
++    assert seen == [infer.BATCH] * 2 == [3, 3]
++    for f in (infer.read_slab, infer.find_direction):
++        assert inspect.signature(f).parameters["batch_size"].default == infer.BATCH
+-- 
+2.55.0.windows.1
+

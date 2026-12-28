@@ -1,0 +1,1023 @@
+diff --git a/vesuvius/docs/ink_detection.md b/vesuvius/docs/ink_detection.md
+index bbda1bd0135897d33e4e44a6d335e35691d433b2..ead86ebff07e3d94a01a63193ced9e067f790024 100644
+--- a/vesuvius/docs/ink_detection.md
++++ b/vesuvius/docs/ink_detection.md
+@@ -580,3 +580,6 @@ uv run --no-sync pytest tests -m "not slow and not network"
+   derived pyramid means.
+ - `torch.compile` is best effort. If compilation fails, inference logs a
+   warning and continues eagerly.
++- On CUDA, inference turns off PyTorch's timed choice of pointwise kernels, which
++  made the output change slightly each time the model was recompiled. The output
++  can still differ slightly from `--no-compile`.
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/infer.py b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+index 30d7b8f6a7ed283eb13f8f5eccfc0aec0c964e6a..cd73ee53fe25fe54cf0c71aed08eda2dacec55b9 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/infer.py
+@@ -9,6 +9,7 @@ import json
+ import logging
+ import math
+ import shutil
++import sys
+ import tempfile
+ import threading
+ from concurrent.futures import Future, ThreadPoolExecutor
+@@ -405,7 +406,8 @@ def compute_nonempty_mask_from_lowres_array(array: Any) -> np.ndarray:
+     if len(shape) != 3:
+         raise ValueError(f"Occupancy array must be rank 2 or 3, got {shape!r}")
+     depth_axis = 0 if int(np.argmin(shape)) == 0 else 2
+-    return np.any(values != 0, axis=depth_axis)
++    # Reduce the numeric volume directly, without a second 3D boolean volume.
++    return np.any(values, axis=depth_axis)
+ 
+ 
+ def build_lowres_block_mask(
+@@ -644,12 +646,15 @@ class FlatBlockDataset(Dataset):
+ 
+     def __getitem__(self, index: int):
+         block = self.blocks[index]
+-        patch_HWZ = self.reader.read(
+-            block.y0,
+-            block.x0,
+-            self.patch_size,
+-            self.patch_size,
+-        )
++        if (self.preprocessing == "tifxyz_robust" and isinstance(self.reader, FlatPatchReader)
++                and self.reader.output_depth == self.reader.layer_indices.size
++                and block.valid_h == block.valid_w == self.patch_size):
++            # No padding: normalize directly from the raw view without an H/W/Z copy.
++            patch_HWZ = self.reader._read_raw(
++                block.y0, block.y0 + self.patch_size, block.x0, block.x0 + self.patch_size
++            )
++        else:
++            patch_HWZ = self.reader.read(block.y0, block.x0, self.patch_size, self.patch_size)
+         # Measure occupancy before normalization because robust normalization
+         # maps an all-zero patch to nonzero values.
+         nonempty = int(patch_HWZ.any())
+@@ -778,7 +783,10 @@ def compute_chunk_contribution_counts(
+ 
+ 
+ class ChunkAccumulator:
+-    """Accumulate float32 probability and weight sums by output chunk."""
++    """Accumulate float32 probability and weight sums by output chunk.
++
++    Without a ``weight_sum_store`` only the final byte per pixel is stored.
++    """
+ 
+     def __init__(
+         self,
+@@ -872,6 +880,10 @@ class ChunkAccumulator:
+         probability, weight = self.buffers.pop(key)
+         self.seen_counts.pop(key, None)
+         y0, y1, x0, x1 = self._bounds(key)
++        if self.weight_sum_store is None:
++            # All contributions are in. Keep only the final byte per pixel.
++            self.prob_sum_store[y0:y1, x0:x1] = _encode_tile(probability, weight)
++            return
+         self.prob_sum_store[y0:y1, x0:x1] = probability
+         self.weight_sum_store[y0:y1, x0:x1] = weight
+ 
+@@ -942,6 +954,31 @@ def run_block_inference(
+     """Forward nonempty flat patches and feed their weighted probabilities."""
+ 
+     mask_f32 = None if mask is None else mask.astype(np.float32, copy=False)
++
++    def blend(probabilities, metadata, copied) -> None:
++        if copied is not None:
++            copied.synchronize()
++        for probability, values in zip(probabilities.numpy()[:, 0], metadata.numpy()):
++            y0, x0, valid_h, valid_w = (int(value) for value in values[:4])
++            tile = probability[:valid_h, :valid_w]
++            weights = weight_map[:valid_h, :valid_w]
++            if mask_f32 is not None:
++                weights = weights * mask_f32[y0 : y0 + valid_h, x0 : x0 + valid_w]
++            if roi_bounds is not None:
++                clipped = clip_block_to_roi(Block(y0, x0, valid_h, valid_w), roi_bounds)
++                if clipped is None:
++                    continue
++                source_y0 = clipped.y0 + roi_bounds[0] - y0
++                source_x0 = clipped.x0 + roi_bounds[2] - x0
++                source = (
++                    slice(source_y0, source_y0 + clipped.valid_h),
++                    slice(source_x0, source_x0 + clipped.valid_w),
++                )
++                tile, weights = tile[source], weights[source]
++                y0, x0 = clipped.y0, clipped.x0
++            accumulator.add_tile(y0=y0, x0=x0, tile=tile, tile_weights=weights)
++
++    pending = None
+     autocast = (
+         torch.autocast("cuda", dtype=amp_dtype)
+         if device.type == "cuda"
+@@ -970,10 +1007,12 @@ def run_block_inference(
+             # Only CUDA gets non_blocking: on torch 2.11/2.12 an MPS copy can
+             # read this boolean-index temporary after it is freed
+             # (pytorch/pytorch#189690).
+-            images_BCZYX = images_BCZYX[keep].to(
++            # Indexing copies out of pinned memory, which makes the upload block.
++            if not bool(keep.all()):
++                images_BCZYX, metadata = images_BCZYX[keep], metadata[keep]
++            images_BCZYX = images_BCZYX.to(
+                 device, non_blocking=device.type == "cuda"
+             )
+-            metadata = metadata[keep]
+             if tta_axes:
+                 probabilities = predict_with_mirror_tta(
+                     model,
+@@ -986,33 +1025,25 @@ def run_block_inference(
+                     model(images_BCZYX),
+                     image_hw=tuple(int(value) for value in images_BCZYX.shape[-2:]),
+                 )
+-            probabilities_np = probabilities.cpu().numpy()[:, 0]
+-            for probability, values in zip(probabilities_np, metadata.numpy()):
+-                y0, x0, valid_h, valid_w = (int(value) for value in values[:4])
+-                tile = probability[:valid_h, :valid_w]
+-                weights = weight_map[:valid_h, :valid_w]
+-                if mask_f32 is not None:
+-                    weights = weights * mask_f32[
+-                        y0 : y0 + valid_h, x0 : x0 + valid_w
+-                    ]
+-                if roi_bounds is not None:
+-                    clipped = clip_block_to_roi(Block(y0, x0, valid_h, valid_w), roi_bounds)
+-                    if clipped is None:
+-                        continue
+-                    source_y0 = clipped.y0 + roi_bounds[0] - y0
+-                    source_x0 = clipped.x0 + roi_bounds[2] - x0
+-                    source = (
+-                        slice(source_y0, source_y0 + clipped.valid_h),
+-                        slice(source_x0, source_x0 + clipped.valid_w),
+-                    )
+-                    tile, weights = tile[source], weights[source]
+-                    y0, x0 = clipped.y0, clipped.x0
+-                accumulator.add_tile(
+-                    y0=y0,
+-                    x0=x0,
+-                    tile=tile,
+-                    tile_weights=weights,
+-                )
++            # On CUDA, blend the previous batch while the GPU runs this one.
++            if device.type == "cuda":
++                probabilities = probabilities.to("cpu", non_blocking=True)
++                copied = torch.cuda.Event(blocking=True)
++                copied.record(torch.cuda.current_stream(device))
++                if pending is not None:
++                    blend(*pending)
++                pending = probabilities, metadata, copied
++            else:
++                blend(probabilities.cpu(), metadata, None)
++        if pending is not None:
++            blend(*pending)
++
++
++def _encode_tile(probability, weight):
++    np.divide(probability, weight, out=probability, where=weight > 1e-6)
++    np.clip(probability, 0, 1, out=probability)
++    probability *= 255
++    return probability.astype(np.uint8, copy=False)
+ 
+ 
+ def iter_probability_tiles(
+@@ -1027,16 +1058,16 @@ def iter_probability_tiles(
+     for y0 in range(0, height, tile_h):
+         for x0 in range(0, width, tile_w):
+             y1, x1 = min(height, y0 + tile_h), min(width, x0 + tile_w)
++            if weight_sum_store is None:
++                yield prob_sum_store[y0:y1, x0:x1]
++                continue
+             probability = np.asarray(
+                 prob_sum_store[y0:y1, x0:x1], dtype=np.float32
+             )
+             weight = np.asarray(
+                 weight_sum_store[y0:y1, x0:x1], dtype=np.float32
+             )
+-            np.divide(probability, weight, out=probability, where=weight > 1e-6)
+-            np.clip(probability, 0, 1, out=probability)
+-            probability *= 255
+-            yield probability.astype(np.uint8, copy=False)
++            yield _encode_tile(probability, weight)
+ 
+ 
+ def write_output_tiff(
+@@ -1351,6 +1382,7 @@ def infer_single_zarr(
+         occupancy_scale,
+         roi_bounds=roi_bounds,
+     )
++    del occupancy
+     LOGGER.info("Selected %d patches for inference", len(blocks))
+     output_blocks = blocks if roi_bounds is None else [clip_block_to_roi(block, roi_bounds) for block in blocks]
+     LOGGER.info("Output bounds=(%d, %d, %d, %d) shape=%s; parent patch grid retained", *output_bounds, output_shape)
+@@ -1361,6 +1393,41 @@ def infer_single_zarr(
+         preprocessing=configured_model.preprocessing,
+     )
+     effective_batch_size = args.batch_size * max(1, len(args.gpu_ids))
++    weight_map = compute_importance_map_2d(
++        patch_size=(patch_size, patch_size), mode=blend_mode
++    ).numpy()
++    loader_threads = args.loader_threads
++    local_uint8 = (device.type == "cuda" and len(args.gpu_ids) <= 1 and blocks
++                   and depth_first and volume.dtype == np.uint8 and volume.chunks
++                   and configured_model.preprocessing == "tifxyz_robust" and args.auto_loader)
++    if local_uint8:
++        loader_threads = 4
++    steps = np.diff(layer_indices)
++    if (local_uint8 and len(layer_indices) == configured_model.input_depth
++            and (np.all(steps == 1) or np.all(steps == -1)) and min(output_shape) >= patch_size
++            and mask is None and roi_bounds is None and not args.tta_mirror
++            and output_shape[0] * output_shape[1] <= args.max_ram_accumulation_gb * 1024**3
++            and not isinstance(configured_model.model, ProbabilityMeanEnsemble)):
++        from .resident import groups, predict
++
++        free, _ = torch.cuda.mem_get_info(device)
++        limit = min(free, args.resident_mib * 2**20)
++        spans = groups(blocks, len(layer_indices), patch_size, effective_batch_size)
++        max_rows = max(g[-1].y0 - g[0].y0 + patch_size for g in spans) + 2 * chunk_h
++        required = 2 * min(height, max_rows) * width * (len(layer_indices) + 8) + 2 * 1024**3
++        image = None
++        if required <= limit:
++            try:
++                image = predict(volume, layer_indices, blocks, weight_map, configured_model,
++                                device, effective_batch_size, normalize_flat_patch, logits_to_probabilities)
++            except torch.OutOfMemoryError:
++                LOGGER.warning("Resident inference ran out of CUDA memory")
++        if image is not None:
++            LOGGER.info("Resident inference complete")
++            output_tiff.with_suffix(output_tiff.suffix + ".roi.json").unlink(missing_ok=True)
++            write_output_tiff(image, None, output_tiff, tile_shape)
++            return
++        LOGGER.info("Using bounded CPU loader")
+     loader_kwargs: dict[str, Any] = {
+         "dataset": dataset,
+         "batch_size": effective_batch_size,
+@@ -1375,18 +1442,15 @@ def infer_single_zarr(
+             prefetch_factor=args.prefetch_factor,
+             multiprocessing_context="spawn",
+         )
+-    if args.loader_threads > 0:
++    if loader_threads > 0:
+         loader = ThreadedBatchLoader(
+             dataset,
+             batch_size=effective_batch_size,
+-            num_threads=args.loader_threads,
++            num_threads=loader_threads,
+             prefetch_batches=args.prefetch_factor,
+         )
+     else:
+         loader = DataLoader(**loader_kwargs)
+-    weight_map = compute_importance_map_2d(
+-        patch_size=(patch_size, patch_size), mode=blend_mode
+-    ).numpy()
+     tta_axes = (
+         compute_equal_length_mirror_axes(
+             (configured_model.input_depth, patch_size, patch_size)
+@@ -1401,15 +1465,13 @@ def infer_single_zarr(
+             min(tile_shape[0], output_shape[0]),
+             min(tile_shape[1], output_shape[1]),
+         )
+-        accumulation_bytes = 2 * 4 * output_shape[0] * output_shape[1]
++        accumulation_bytes = output_shape[0] * output_shape[1]
+         if accumulation_bytes <= args.max_ram_accumulation_gb * 1024**3:
+-            # Two float32 planes in RAM avoid one temp-zarr write per chunk
+-            # here and one read per chunk when the TIFF is encoded.
+             LOGGER.info(
+-                "Accumulating in RAM (%.2f GiB)", accumulation_bytes / 1024**3
++                "Storing completed tiles in RAM (%.2f GiB)", accumulation_bytes / 1024**3
+             )
+-            probability_sum = np.zeros(output_shape, dtype=np.float32)
+-            weight_sum = np.zeros(output_shape, dtype=np.float32)
++            probability_sum = np.zeros(output_shape, dtype=np.uint8)
++            weight_sum = None
+         else:
+             probability_sum = open_temp_zarr_array(
+                 temporary / "probability.zarr",
+@@ -1656,20 +1718,22 @@ def parse_args(argv: Sequence[str] | None = None):
+     )
+     parser.add_argument("--resolution", default="0")
+     parser.add_argument(
+-        "--num-workers", "--workers", dest="num_workers", type=int, default=4
++        "--num-workers", "--workers", dest="num_workers", type=int,
++        help="Loader processes (default 4, or a faster loader where one applies)",
+     )
+     parser.add_argument("--prefetch-factor", type=int, default=2)
+     parser.add_argument(
+         "--max-ram-accumulation-gb",
+         type=float,
+         default=2.0,
+-        help="Keep the float32 probability/weight sums in RAM when they fit "
+-        "in this many GiB; larger outputs use temporary Zarr arrays",
++        help="Keep the finished output, one byte per pixel, in RAM when it fits "
++        "in this many GiB; larger outputs use temporary Zarr arrays with "
++        "float32 probability/weight sums, eight bytes per pixel",
+     )
+     parser.add_argument(
+         "--loader-threads",
+         type=int,
+-        default=0,
++        default=None,
+         help="Read patches with this many threads instead of spawned "
+         "--num-workers processes (avoids per-worker import cost on Windows)",
+     )
+@@ -1718,9 +1782,20 @@ def parse_args(argv: Sequence[str] | None = None):
+     )
+     parser.add_argument("--gpus")
+     parser.add_argument("--compile-mode", default="reduce-overhead")
+-    parser.add_argument("--no-compile", dest="compile_model", action="store_false")
++    parser.add_argument("--resident-mib", type=int, default=0 if sys.platform == "win32" else 2**31,
++                        help="CUDA budget in MiB for resident inference (0 uses CPU readers, default on Windows)")
++    parser.add_argument("--no-compile", dest="compile_model", action="store_false",
++                        help="Run eagerly, without torch.compile or a CUDA graph")
+     parser.set_defaults(compile_model=True)
+     args = parser.parse_args(argv)
++    if args.resident_mib < 0:
++        parser.error("--resident-mib must be nonnegative")
++    # Only a command that leaves the loader open may get another one.
++    args.auto_loader = args.num_workers is None and args.loader_threads is None
++    if args.loader_threads is None:
++        args.loader_threads = 0
++    if args.num_workers is None:
++        args.num_workers = 4
+     if args.num_workers < 0:
+         parser.error("--num-workers must be nonnegative")
+     if args.prefetch_factor <= 0:
+@@ -1757,6 +1832,7 @@ def main(argv: Sequence[str] | None = None) -> int:
+         device_type=args.device,
+         compile_model=args.compile_model,
+         compile_mode=args.compile_mode,
++        use_cuda_graph=args.compile_model and not isinstance(configured.model, ProbabilityMeanEnsemble),
+     )
+     configured = replace(configured, model=prepared_model)
+     if args.folder is not None:
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/inference_runtime.py b/vesuvius/src/vesuvius/ink_detection/inference/inference_runtime.py
+index 480e78bfdcfdaa51fb5550004ae34a5244a6631a..e7aed70fc064d7c57749719be147a096c6bba8f1 100644
+--- a/vesuvius/src/vesuvius/ink_detection/inference/inference_runtime.py
++++ b/vesuvius/src/vesuvius/ink_detection/inference/inference_runtime.py
+@@ -9,8 +9,6 @@ from typing import Any, Mapping, Sequence
+ 
+ import torch
+ from torch import nn
+-from torch._dynamo.exc import BackendCompilerFailed
+-from torch._inductor.exc import TritonMissing
+ 
+ from vesuvius.ink_detection.models.input_padding import center_pad_input_depth
+ from vesuvius.models.utilities.compilation import has_triton
+@@ -176,6 +174,9 @@ class _CompiledWithEagerFallback(nn.Module):
+         compiled_model = self._compiled_model
+         if compiled_model is None:
+             return self.model(*args, **kwargs)
++        from torch._dynamo.exc import BackendCompilerFailed
++        from torch._inductor.exc import TritonMissing
++
+         try:
+             return compiled_model(*args, **kwargs)
+         except (BackendCompilerFailed, TritonMissing) as exc:
+@@ -186,10 +187,107 @@ class _CompiledWithEagerFallback(nn.Module):
+             return self.model(*args, **kwargs)
+ 
+ 
++class CudaGraphModel(nn.Module):
++    """Replay one CUDA forward for matching batches, running other shapes eagerly.
++
++    The model must be in eval mode, deterministic and without data-dependent
++    Python branches. Use one inference stream and keep model weights fixed.
++    """
++
++    def __init__(self, model: nn.Module) -> None:
++        super().__init__()
++        self.model = model
++        self._recorded = None
++        self._disabled = False
++
++    def reset(self) -> None:
++        """Release the graph and its static buffers between inference jobs."""
++        self._recorded = None
++
++    def forward(self, batch: torch.Tensor) -> torch.Tensor:
++        if self._disabled:
++            return self.model(batch)
++        key = (batch.shape, batch.dtype, batch.device,
++               torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
++        try:
++            if self._recorded is None or batch.shape[0] > self._key[0][0]:
++                self.reset()
++                with torch.cuda.device(batch.device):
++                    self._record(batch)
++                self._key = key
++            if key == self._key:
++                with torch.cuda.device(batch.device):
++                    return self._replay(batch)
++            return self.model(batch)
++        except torch.OutOfMemoryError:
++            reason = "out of memory"
++        except torch.AcceleratorError as exc:
++            if self._recorded is not None:
++                raise
++            reason = str(exc)
++        # Leave the exception handler first so its traceback releases the buffers.
++        self.reset()
++        self._disabled = True
++        LOGGER.warning("Not using a CUDA graph (%s); continuing eagerly", reason)
++        return self.model(batch)
++
++    def _replay(self, batch: torch.Tensor) -> torch.Tensor:
++        graph, static_input, static_output = self._recorded
++        static_input.copy_(batch)
++        graph.replay()
++        return static_output.clone()  # the next replay overwrites static_output
++
++    def _record(self, batch: torch.Tensor) -> None:
++        current = torch.cuda.current_stream(batch.device)
++        stream = torch.cuda.Stream(device=batch.device)
++        stream.wait_stream(current)
++        with torch.cuda.stream(stream):
++            for _ in range(3):
++                self.model(batch)
++        current.wait_stream(stream)
++        graph = torch.cuda.CUDAGraph()
++        static_input = batch.clone()
++        try:
++            # Do not reuse cached casts or capture loader threads pinning memory.
++            with torch.autocast(
++                "cuda", dtype=torch.get_autocast_dtype("cuda"),
++                enabled=torch.is_autocast_enabled("cuda"), cache_enabled=False,
++            ), torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
++                static_output = self.model(static_input)
++        except (torch.AcceleratorError, torch.OutOfMemoryError):
++            # capture_end can fail before restoring the stream and leave a
++            # pending CUDA error for the next launch.
++            torch.cuda.set_stream(current)
++            try:
++                batch.new_zeros(1)
++            except torch.AcceleratorError:
++                pass
++            raise
++        self._recorded = graph, static_input, static_output
++
++
++
+ def _uses_cuda(model: nn.Module) -> bool:
+     return any(parameter.is_cuda for parameter in model.parameters())
+ 
+ 
++def _cuda_compile_settings(mode: str) -> dict:
++    """``mode`` plus the options that make every compilation compute the same values.
++
++    By default Inductor times several block sizes of each pointwise kernel at its
++    first use and keeps the fastest. The timing is noisy and the block size changes
++    the rounding, so two compilations of one model differed in some output pixels.
++    """
++
++    from torch import _inductor
++
++    fixed = {"triton.autotune_pointwise": False, "deterministic": True}
++    known = _inductor.list_options()
++    # torch.compile takes a mode or options, not both.
++    return {"options": {**_inductor.list_mode_options(mode),
++                        **{name: value for name, value in fixed.items() if name in known}}}
++
++
+ def maybe_compile_model(
+     model: nn.Module,
+     *,
+@@ -215,7 +313,8 @@ def maybe_compile_model(
+         LOGGER.info("Triton is not installed; skipping torch.compile for the CUDA model")
+         return model, False
+     try:
+-        compiled_model = compile_fn(model, mode=str(mode), fullgraph=False, dynamic=False)
++        settings = _cuda_compile_settings(str(mode)) if _uses_cuda(model) else {"mode": str(mode)}
++        compiled_model = compile_fn(model, fullgraph=False, dynamic=False, **settings)
+     except Exception as exc:
+         LOGGER.warning("torch.compile failed (%s); continuing eagerly", exc)
+         return model, False
+@@ -232,6 +331,7 @@ def prepare_model_for_inference(
+     compile_model: bool,
+     compile_mode: str,
+     device_type: str = "auto",
++    use_cuda_graph: bool = False,
+ ) -> tuple[nn.Module, torch.device]:
+     """Move, optionally wrap, and optionally compile an inference model."""
+ 
+@@ -282,4 +382,12 @@ def prepare_model_for_inference(
+         enabled=compile_enabled,
+         mode=compile_mode,
+     )
++    if (
++        use_cuda_graph
++        and device.type == "cuda"
++        and not compile_enabled
++        and not isinstance(model, nn.DataParallel)
++        and not model.training
++    ):
++        model = CudaGraphModel(model)
+     return model, device
+diff --git a/vesuvius/src/vesuvius/ink_detection/inference/resident.py b/vesuvius/src/vesuvius/ink_detection/inference/resident.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..66d33ff21a203eb1e69b13ef3ecb213684715a76
+--- /dev/null
++++ b/vesuvius/src/vesuvius/ink_detection/inference/resident.py
+@@ -0,0 +1,111 @@
++"""Ordered inference over a rolling band of uint8 ZYX chunks."""
++
++import numpy as np
++import torch
++
++
++def _tables(flat):
++    """Match vc_reader robust normalization for uint8 bins, including linear ranks."""
++    n = flat.size(1)
++    count = torch.zeros((len(flat), 256), device=flat.device, dtype=torch.int32)
++    count.scatter_add_(1, flat, count.new_ones(()).expand_as(flat))
++    cumulative = count.cumsum(1)
++
++    def percentile(q, values, counts=cumulative):
++        index = n * q + (1 - q) - 1
++        k = int(index)
++        pair = torch.stack(((counts <= k).sum(1), (counts <= min(k + 1, n - 1)).sum(1)), 1)
++        a, b = values.gather(1, pair).split(1, dim=1)
++        t = index - k
++        return b - (b - a) * (1 - t) if t >= .5 else a + (b - a) * t
++
++    bins = torch.arange(256, device=flat.device, dtype=torch.double).expand_as(count)
++    low, high = percentile(.01, bins), percentile(.99, bins)
++    clipped = bins.clamp(low, high).float().double()
++    centered = clipped - percentile(.5, clipped)
++    deviations, order = centered.abs().sort(1)
++    scale = 1.4826 * percentile(.5, deviations, count.gather(1, order).cumsum(1))
++    # For zero MAD the reference sums squared differences in voxel order.
++    exceptional = (scale < 1e-6) & (high != low)
++    return (centered / scale.clamp_min(1e-6)).float(), count[:, 0] != n, exceptional[:, 0]
++
++
++def _normalize(raw, normalize):
++    indices = raw.flatten(1).int()
++    table, keep, exceptional = _tables(indices)
++    values = table.gather(1, indices).view_as(raw)
++    del indices
++    flags = torch.stack((keep, exceptional), 1).cpu().numpy()
++    exceptional_rows = np.flatnonzero(flags[:, 1])
++    if len(exceptional_rows):
++        indices = torch.as_tensor(exceptional_rows, device=raw.device)
++        patches = raw.index_select(0, indices).cpu().numpy()
++        fixed = np.stack([normalize(p, "tifxyz_robust") for p in patches])
++        values.index_copy_(0, indices, torch.from_numpy(fixed).to(raw.device))
++    return values.unsqueeze(1), flags[:, 0]
++
++
++def groups(blocks, depth, size, batch):
++    count = max(batch, (16 * 1024**2 // (depth * size**2 * batch)) * batch)
++    for offset in range(0, len(blocks), count):
++        yield blocks[offset:offset + count]
++
++
++@torch.inference_mode()
++def predict(volume, layers, blocks, weights, configured, device, batch, normalize, probabilities):
++    depth, height, width = len(layers), *volume.shape[1:]
++    size = len(weights)
++    start, reverse = int(min(layers)), layers[0] > layers[-1]
++    rows = volume.chunks[1]
++    result = np.zeros((height, width), dtype=np.uint8)
++    top = end = 0
++
++    def finish(stop):
++        if stop > top:
++            p, w = sums[:, :stop - top]
++            p.div_(w.masked_fill_(w <= 1e-6, 1))
++            result[top:stop] = p.clamp_(0, 1).mul_(255).byte().cpu().numpy()
++
++    kernel = torch.from_numpy(weights).to(device)
++    for part in groups(blocks, depth, size, batch):
++        # Blocks are row-major. Future batches cannot contribute above the new band.
++        if part[-1].y0 + size > end:
++            first = part[0].y0 // rows * rows
++            last = min(height, ((part[-1].y0 + size + rows - 1) // rows) * rows)
++            finish(min(first, end))
++            overlap = max(0, end - first)
++            data = torch.empty((depth, last - first, width), device=device, dtype=torch.uint8)
++            state = torch.zeros((2, last - first, width), device=device)
++            if overlap:
++                data[:, :overlap].copy_(source[:, -overlap:])
++                state[:, :overlap].copy_(sums[:, -overlap:])
++            source, sums, top, end = data, state, first, last
++            for row in range(top + overlap, end, rows):
++                strip = torch.from_numpy(np.asarray(volume[start:start + depth, row:row + rows, :]))
++                source[:, row-top:row-top+rows].copy_(strip.flip(0) if reverse else strip)
++                del strip
++        windows = source.unfold(1, size, 1).unfold(2, size, 1).permute(1, 2, 0, 3, 4)
++        y, x = torch.tensor([(b.y0 - top, b.x0) for b in part], device=device).T
++        images, keep = _normalize(windows[y, x], normalize)
++        del windows
++        for i in range(0, len(part), batch):
++            # Preserve the original batch boundaries even around empty patches.
++            selected = np.flatnonzero(keep[i:i + batch]).tolist()
++            if not selected:
++                continue
++            inputs = images[i:i + batch]
++            if len(selected) != len(inputs):
++                inputs = inputs[selected]
++            with torch.autocast("cuda", dtype=configured.amp_dtype):
++                logits = configured.model(inputs)
++                tiles = probabilities(logits, image_hw=(size, size))[:, 0]
++            # Separate multiplication and ordered additions avoid FMA and atomics.
++            for j, tile in zip(selected, (tiles * kernel).unbind()):
++                b = part[i + j]
++                region = (slice(b.y0 - top, b.y0 - top + size), slice(b.x0, b.x0 + size))
++                sums[0][region].add_(tile)
++                sums[1][region].add_(kernel)
++            del inputs
++        del images
++    finish(end)
++    return result
+diff --git a/vesuvius/src/vesuvius/models/build/build_network_from_config.py b/vesuvius/src/vesuvius/models/build/build_network_from_config.py
+index 59a9e64a0f35c5f783f6356c047416f229a35f44..58031c6c65e944f7fdf423ce58a1d9f4ad3ff2e9 100644
+--- a/vesuvius/src/vesuvius/models/build/build_network_from_config.py
++++ b/vesuvius/src/vesuvius/models/build/build_network_from_config.py
+@@ -55,10 +55,6 @@ from .decoder import Decoder
+ from .activations import SwiGLUBlock, GLUBlock
+ from .simple_conv_blocks import ConvDropoutNormReLU
+ from .guidance import TokenBook3D
+-from .primus_wrapper import PrimusEncoder, PrimusDecoder
+-from .mednext.factory import get_mednext_v1_config
+-from .mednext_wrapper import MedNeXtEncoder, MedNeXtDecoder
+-from .pretrained_backbones.dinov2 import build_dinov2_backbone, build_dinov2_decoder
+ 
+ 
+ class LearnedMLPZProjection(nn.Module):
+@@ -868,6 +864,7 @@ class NetworkFromConfig(nn.Module):
+             return
+ 
+         input_shape = tuple(model_config.get("input_shape", self.patch_size))
++        from .pretrained_backbones.dinov2 import build_dinov2_backbone
+         self.guide_backbone = build_dinov2_backbone(
+             self.guide_backbone_name,
+             input_channels=self.in_channels,
+@@ -1132,6 +1129,7 @@ class NetworkFromConfig(nn.Module):
+         decoder_type = model_config.get("pretrained_decoder_type", "primus_patch_decode")
+         config_path = model_config.get("pretrained_backbone_config_path")
+ 
++        from .pretrained_backbones.dinov2 import build_dinov2_backbone, build_dinov2_decoder
+         self.shared_encoder = build_dinov2_backbone(
+             self.pretrained_backbone,
+             input_channels=self.in_channels,
+@@ -1226,6 +1224,8 @@ class NetworkFromConfig(nn.Module):
+         if model_id in (None, ""):
+             raise ValueError("mednext_model_id must be explicitly set for mednext architectures")
+ 
++        from .mednext.factory import get_mednext_v1_config
++        from .mednext_wrapper import MedNeXtEncoder, MedNeXtDecoder
+         base_cfg = get_mednext_v1_config(model_id)
+         width_factor = int(model_config.get("mednext_width_factor", 1))
+         if width_factor not in {1, 2}:
+@@ -1425,6 +1425,7 @@ class NetworkFromConfig(nn.Module):
+         print(f"Using decoder activation: {decoder_act_str}")
+         
+         # Initialize shared Primus encoder
++        from .primus_wrapper import PrimusEncoder, PrimusDecoder
+         self.shared_encoder = PrimusEncoder(
+             input_channels=self.in_channels,
+             config_name=config_name,
+@@ -1575,6 +1576,7 @@ class NetworkFromConfig(nn.Module):
+         # For MAE training with Primus, we need to get the mask
+         if return_mae_mask:
+             # MAE training requires mask from the encoder
++            from .primus_wrapper import PrimusEncoder
+             if not isinstance(self.shared_encoder, PrimusEncoder):
+                 raise RuntimeError(
+                     "MAE training (return_mae_mask=True) is only supported with Primus architecture. "
+diff --git a/vesuvius/tests/ink_detection/test_cuda_graph_model.py b/vesuvius/tests/ink_detection/test_cuda_graph_model.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a00c685ec935d9a2d628bdb8167a9ebcbcfca64
+--- /dev/null
++++ b/vesuvius/tests/ink_detection/test_cuda_graph_model.py
+@@ -0,0 +1,105 @@
++"""Graph policy tests with two simulated devices and no CUDA dependency."""
++
++from contextlib import contextmanager, nullcontext
++from unittest.mock import Mock
++
++import pytest
++import torch
++from torch import nn
++
++from vesuvius.ink_detection.inference import inference_runtime as runtime
++
++
++@pytest.fixture
++def cuda(monkeypatch):
++    state = Mock(active=torch.device("cuda:0"), enabled=True, dtype=torch.float16)
++    state.trace = []
++
++    @contextmanager
++    def device(target):
++        previous, state.active = state.active, target
++        try:
++            yield
++        finally:
++            state.active = previous
++
++    def capture(graph, *, stream, **kwargs):
++        assert stream is state.stream
++        state.trace.append(("capture", state.active))
++        return nullcontext()
++
++    state.graph.replay.side_effect = lambda: state.trace.append(("replay", state.active))
++    monkeypatch.setattr(torch.cuda, "device", device)
++    monkeypatch.setattr(torch.cuda, "current_stream", state.current_stream)
++    monkeypatch.setattr(torch.cuda, "Stream", Mock(return_value=state.stream))
++    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
++    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: state.graph)
++    monkeypatch.setattr(torch.cuda, "graph", capture)
++    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
++    monkeypatch.setattr(torch, "is_autocast_enabled", lambda device: state.enabled)
++    monkeypatch.setattr(torch, "get_autocast_dtype", lambda device: state.dtype)
++    return state
++
++
++def batch():
++    return Mock(shape=(4, 1), dtype=torch.float32, device=torch.device("cuda:1"))
++
++
++def test_prepare_record_and_replay_on_nondefault_device(cuda, monkeypatch):
++    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
++    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
++    model = nn.Identity().eval()
++    model.to = Mock(return_value=model)
++    wrapped, device = runtime.prepare_model_for_inference(
++        model, gpu_ids=[1], compile_model=False, compile_mode="default", use_cuda_graph=True,
++    )
++    model.to.assert_called_once_with(torch.device("cuda:1"))
++    first, second = batch(), batch()
++    wrapped(first)
++    wrapped(second)
++    torch.cuda.Stream.assert_called_once_with(device=device)
++    cuda.current_stream.assert_called_once_with(device)
++    assert cuda.trace == [("capture", device), ("replay", device), ("replay", device)]
++    assert cuda.active == torch.device("cuda:0")
++    first.clone.return_value.copy_.assert_called_with(second)
++    wrapped.reset()
++    assert wrapped._recorded is None
++
++
++@pytest.mark.parametrize("field,value", [
++    ("shape", (2, 1)), ("dtype", torch.bfloat16), ("device", torch.device("cuda:0")),
++    ("enabled", False), ("amp", torch.bfloat16),
++])
++def test_mismatch_runs_eagerly(cuda, field, value):
++    model = runtime.CudaGraphModel(nn.Identity().eval())
++    model(batch())
++    x = batch()
++    if field in ("amp", "enabled"):
++        setattr(cuda, "dtype" if field == "amp" else field, value)
++    else:
++        setattr(x, field, value)
++    assert model(x) is x
++    assert cuda.graph.replay.call_count == 1
++
++
++@pytest.mark.parametrize("failure", ["replay", "clone"])
++def test_oom_releases_graph_and_retries_eagerly(cuda, failure):
++    model = runtime.CudaGraphModel(nn.Identity().eval())
++    x = batch()
++    model(x)
++    operation = cuda.graph.replay if failure == "replay" else x.clone.return_value.clone
++    operation.side_effect = torch.OutOfMemoryError()
++    assert model(x) is x
++    assert model._recorded is None
++    assert model(x) is x
++    assert torch.cuda.Stream.call_count == 1
++
++
++@pytest.mark.parametrize("error", [RuntimeError, ValueError, KeyError])
++@pytest.mark.parametrize("fail_at", [1, 4])
++def test_model_errors_propagate_once(cuda, error, fail_at):
++    model = nn.Identity().eval()
++    model.forward = Mock(side_effect=[batch()] * (fail_at - 1) + [error("broken")])
++    with pytest.raises(error, match="broken"):
++        runtime.CudaGraphModel(model)(batch())
++    assert model.forward.call_count == fail_at
+diff --git a/vesuvius/tests/ink_detection/test_inference_boundaries.py b/vesuvius/tests/ink_detection/test_inference_boundaries.py
+index bb23a182c9f0e6f688aed7b5bd469a44c952a8ad..a6307350c3fd41ac0b346ddab733c35ed36491d4 100644
+--- a/vesuvius/tests/ink_detection/test_inference_boundaries.py
++++ b/vesuvius/tests/ink_detection/test_inference_boundaries.py
+@@ -226,6 +226,33 @@ def test_compile_keeps_using_a_backend_that_works(monkeypatch, caplog):
+     assert caplog.text == ""
+ 
+ 
++@pytest.mark.parametrize("missing", [None, "triton.autotune_pointwise"])
++def test_cuda_compile_does_not_pick_kernels_by_timing(monkeypatch, missing):
++    from torch import _inductor
++
++    from vesuvius.ink_detection.inference import inference_runtime
++
++    real_compile, calls = torch.compile, []
++
++    def compile_fn(model, **kwargs):
++        calls.append(kwargs)
++        return real_compile(model, **kwargs)
++
++    known = [name for name in _inductor.list_options() if name != missing]
++    monkeypatch.setattr(_inductor, "list_options", lambda: known)
++    monkeypatch.setattr(inference_runtime, "_uses_cuda", lambda model: True)
++    monkeypatch.setattr(inference_runtime, "has_triton", lambda: True)
++    monkeypatch.setattr(torch, "compile", compile_fn)
++
++    _, enabled = maybe_compile_model(nn.Linear(3, 2), enabled=True, mode="reduce-overhead")
++
++    expected = {**_inductor.list_mode_options("reduce-overhead"),
++                "triton.autotune_pointwise": False, "deterministic": True}
++    expected.pop(missing, None)
++    assert enabled, "torch.compile must accept the options"
++    assert calls == [{"options": expected, "fullgraph": False, "dynamic": False}]
++
++
+ def test_compile_wrapper_keeps_module_behaviour(monkeypatch):
+     """The eager module is the registered child, so .eval() and .to() still reach it."""
+ 
+diff --git a/vesuvius/tests/ink_detection/test_readback.py b/vesuvius/tests/ink_detection/test_readback.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b9310ae3819a05d313cb970e2744a6f1c8213c1
+--- /dev/null
++++ b/vesuvius/tests/ink_detection/test_readback.py
+@@ -0,0 +1,49 @@
++"""Exercise the CUDA pipeline on CPU, including the final pending batch."""
++
++from contextlib import nullcontext
++from unittest.mock import Mock
++
++import numpy as np
++import torch
++
++from vesuvius.ink_detection.inference.infer import run_block_inference
++
++
++def test_readback_uses_selected_device_and_waits_before_blending(monkeypatch):
++    device = torch.device("cuda:1")
++    stream = object()
++    events = []
++    order = []
++    original_to = torch.Tensor.to
++
++    def transfer(tensor, target, **kwargs):
++        if target == device:
++            assert kwargs["non_blocking"]
++            order.append("upload")
++            return tensor
++        return original_to(tensor, target, **kwargs)
++
++    def new_event(*, blocking):
++        assert blocking
++        event = Mock()
++        event.synchronize.side_effect = lambda: order.append("wait")
++        events.append(event)
++        return event
++
++    current = Mock(return_value=stream)
++    monkeypatch.setattr(torch.cuda, "current_stream", current)
++    monkeypatch.setattr(torch.cuda, "Event", new_event)
++    monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
++    monkeypatch.setattr(torch.Tensor, "to", transfer)
++    accumulator = Mock()
++    accumulator.add_tile.side_effect = lambda **kw: order.append("blend")
++    batch = torch.ones(1, 1, 1, 2, 2), torch.tensor([[0, 0, 2, 2, 1]])
++    run_block_inference(
++        loader=[batch, batch], model=lambda x: x.mean(2), accumulator=accumulator,
++        weight_map=np.ones((2, 2), dtype=np.float32), mask=None, device=device,
++        amp_dtype=None, tta_axes=(), tta_batch_size=None,
++    )
++    assert order == ["upload", "upload", "wait", "blend", "wait", "blend"]
++    assert [call.args for call in current.call_args_list] == [(device,), (device,)]
++    for event in events:
++        event.record.assert_called_once_with(stream)
+diff --git a/vesuvius/tests/ink_detection/test_resident.py b/vesuvius/tests/ink_detection/test_resident.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e895e4634ab02a1cb4588f87fd4b4d799ce49af
+--- /dev/null
++++ b/vesuvius/tests/ink_detection/test_resident.py
+@@ -0,0 +1,131 @@
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from vesuvius.ink_detection.inference import infer, resident
++
++
++def test_explicit_zero_loader_threads_disables_automatic_loader():
++    args = infer.parse_args(["v", "m", "out.tif", "--loader-threads", "0"])
++    assert args.loader_threads == 0
++    assert not args.auto_loader
++
++
++@pytest.mark.parametrize("axis", [0, 2])
++def test_occupancy_reduces_the_input_directly(axis):
++    a = np.zeros((3, 5, 6), dtype=np.uint8)
++    a[1, 3, 4] = 255
++    volume = np.moveaxis(a, 0, axis)
++    np.testing.assert_array_equal(infer.compute_nonempty_mask_from_lowres_array(volume),
++                                  (volume != 0).any(axis=axis))
++
++
++def test_encode_only_after_final_contribution():
++    output = np.zeros((2, 4), dtype=np.uint8)
++    weights = np.array([[1, 0], [1e-8, .25]], dtype=np.float32)
++    acc = infer.ChunkAccumulator(
++        shape=output.shape, chunk_shape=(2, 2), prob_sum_store=output,
++        weight_sum_store=None, contribution_counts={infer.ChunkKey(0, 0): 2, infer.ChunkKey(0, 1): 1},
++    )
++    acc.add_tile(y0=0, x0=0, tile=np.full((2, 2), .1, np.float32), tile_weights=weights)
++    assert not output.any() and len(acc.buffers) == 1
++    acc.skip_tile(y0=0, x0=2, valid_h=2, valid_w=2)
++    acc.add_tile(y0=0, x0=0, tile=np.full((2, 2), .9, np.float32), tile_weights=weights)
++    np.testing.assert_array_equal(output, [[127, 0, 0, 0], [0, 127, 0, 0]])
++    assert not acc.buffers and not acc.seen_counts
++
++
++@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
++    not torch.cuda.is_available(), reason="requires CUDA"))])
++def test_robust_tables(device):
++    rng = np.random.default_rng(42)
++    raw = rng.integers(0, 256, (8, 3, 16, 16), dtype=np.uint8)
++    raw[0] = 0
++    raw[1] = 47
++    raw[2, :2] = 0
++    raw[3].ravel()[:384] = 0
++    raw[3].ravel()[384:] = 255
++    raw[4, :, :15] = 0
++    raw[5] %= 7
++    actual, keep = resident._normalize(torch.from_numpy(raw).to(device), infer.normalize_flat_patch)
++    expected = np.stack([infer.normalize_flat_patch(p, "tifxyz_robust") for p in raw])
++    np.testing.assert_array_equal(actual[:, 0].cpu().numpy(), expected)
++    np.testing.assert_array_equal(keep, raw.any(axis=(1, 2, 3)))
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
++@pytest.mark.parametrize("layers", [[1, 2, 3], [3, 2, 1]])
++def test_resident_order_and_edges(monkeypatch, layers):
++    reads = []
++
++    class Volume(np.ndarray):
++        chunks = (5, 16, 16)
++
++        def __getitem__(self, key):
++            if self.shape == (5, 37, 45) and isinstance(key, tuple) and len(key) == 3:
++                reads.append(key[1].start)
++            return super().__getitem__(key)
++
++    volume = np.random.default_rng(3).integers(0, 256, (5, 37, 45), dtype=np.uint8).view(Volume)
++    volume[:, :16, :16] = 0
++    blocks = infer.iter_blocks(image_shape=(37, 45), patch_size=16, stride=8,
++                               mask_lowres=None, occupancy_scale=(1, 1))
++    weights = infer.compute_importance_map_2d(patch_size=(16, 16), mode="hann").numpy()
++    sizes = []
++
++    def model(x):
++        sizes.append(len(x))
++        return x[:, :, 0]
++
++    config = SimpleNamespace(model=model, amp_dtype=torch.float16)
++    monkeypatch.setattr(resident, "groups", lambda blocks, d, s, n:
++                        (blocks[i:i+n] for i in range(0, len(blocks), n)))
++    reads.clear()
++    actual = resident.predict(volume, layers, blocks, weights, config, torch.device("cuda"),
++                              4, infer.normalize_flat_patch, infer.logits_to_probabilities)
++    assert sizes[0] == 3
++    assert reads == [0, 16, 32]
++    sums = np.zeros((37, 45), np.float32)
++    counts = np.zeros_like(sums)
++    for b in blocks:
++        region = np.s_[b.y0:b.y0 + 16, b.x0:b.x0 + 16]
++        patch = np.asarray(volume)[layers][:, region[0], region[1]]
++        if patch.any():
++            norm = infer.normalize_flat_patch(patch, "tifxyz_robust")
++            sums[region] += torch.tensor(norm[0], device="cuda").sigmoid().cpu().numpy() * weights
++            counts[region] += weights
++    np.divide(sums, counts, out=sums, where=counts > 1e-6)
++    np.testing.assert_array_equal(actual, (sums.clip(0, 1) * 255).astype(np.uint8))
++
++
++@pytest.mark.parametrize("direction", ["forward", "reverse"])
++@pytest.mark.parametrize("budget", [1, 8192])
++def test_small_budget_or_cuda_oom_uses_bounded_loader(monkeypatch, tmp_path, budget, direction):
++    class Volume(np.ndarray):
++        chunks = (3, 16, 16)
++
++    volume = np.ones((3, 32, 32), dtype=np.uint8).view(Volume)
++    monkeypatch.setattr(infer, "open_volume_root", lambda path: volume)
++    monkeypatch.setattr(infer, "select_volume_level", lambda *a, **k: volume)
++    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (8 << 30, 8 << 30))
++    called = []
++
++    def oom(*args):
++        called.append(True)
++        raise torch.OutOfMemoryError()
++
++    def inspect_loader(**kw):
++        assert isinstance(kw["loader"], infer.ThreadedBatchLoader)
++        called.append("bounded")
++
++    monkeypatch.setattr(resident, "predict", oom)
++    monkeypatch.setattr(infer, "run_block_inference", inspect_loader)
++    monkeypatch.setattr(infer, "write_output_tiff", lambda *args: None)
++    args = infer.parse_args(["v", "m", "out.tif", "--gpus", "0", "--resident-mib", str(budget)])
++    config = infer.ConfiguredModel(None, 16, 3, "tifxyz_robust", torch.float16)
++    infer.infer_single_zarr(args=args, input_zarr="v", configured_model=config,
++                           device=torch.device("cuda"), output_tiff=tmp_path / "out.tif",
++                           layer_direction=direction)
++    assert called == (["bounded"] if budget == 1 else [True, "bounded"])

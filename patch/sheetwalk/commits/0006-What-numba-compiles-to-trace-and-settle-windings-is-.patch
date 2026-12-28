@@ -1,0 +1,104 @@
+From 5197fbb5cd427cf0f084e96cbe85590318eecbf0 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:35:35 +0100
+Subject: [PATCH 6/7] What numba compiles to trace and settle windings is kept,
+ as elsewhere
+
+---
+ sheetwalk/contour.py | 8 ++++----
+ sheetwalk/field.py   | 4 ++--
+ sheetwalk/flatten.py | 2 +-
+ sheetwalk/unroll.py  | 2 +-
+ 4 files changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/sheetwalk/contour.py b/sheetwalk/contour.py
+index ea86308..75c0ea8 100644
+--- a/sheetwalk/contour.py
++++ b/sheetwalk/contour.py
+@@ -44,7 +44,7 @@ def _number(f, lo, h, z, centre, side, corner, turns, angle):
+     return np.inf if np.isnan(value) else value - turns - more + np.round(more)
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _follow(f, lo, h, z, centre, side, winding, start, out):
+     """The contour of one winding in one slice, through square cells of STRIDE voxels.
+ 
+@@ -83,7 +83,7 @@ def _follow(f, lo, h, z, centre, side, winding, start, out):
+     return len(out), False
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _trace(f, lo, h, z, centre, side, winding, out):
+     """One winding in one slice: number of its points in `out`, and whether it came around."""
+     start, last = 2, -np.inf
+@@ -99,7 +99,7 @@ def _trace(f, lo, h, z, centre, side, winding, out):
+     return 0, False
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _trace_slices(f, lo, h, heights, centre, side, winding, most):
+     points = np.empty((len(heights), most, 4))
+     count, around = np.zeros(len(heights), np.int64), np.zeros(len(heights), np.bool_)
+@@ -108,7 +108,7 @@ def _trace_slices(f, lo, h, heights, centre, side, winding, most):
+     return points, count, around
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _sheet_near(mask, z, line):
+     """Which points of a contour have a predicted sheet beside them."""
+     out, last = np.zeros(len(line)), len(line) - 1
+diff --git a/sheetwalk/field.py b/sheetwalk/field.py
+index 63c60d0..a341815 100644
+--- a/sheetwalk/field.py
++++ b/sheetwalk/field.py
+@@ -108,7 +108,7 @@ def turn_slope(points, axis, sense):
+     return np.stack([-(along_y * lean[:, 0] + along_x * lean[:, 1]), along_y, along_x], -1)
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _corners(points, lo, h, shape, index, share):
+     for c in range(len(points)):
+         q = np.empty(3)
+@@ -123,7 +123,7 @@ def _corners(points, lo, h, shape, index, share):
+             share[c, e] = (q[0] if u else 1 - q[0]) * (q[1] if v else 1 - q[1]) * (q[2] if w else 1 - q[2])
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _gather(index, share, values):
+     out = np.zeros(len(index))
+     for c in range(len(index)):
+diff --git a/sheetwalk/flatten.py b/sheetwalk/flatten.py
+index 7623318..83c1a9b 100644
+--- a/sheetwalk/flatten.py
++++ b/sheetwalk/flatten.py
+@@ -29,7 +29,7 @@ APART, STEEP = (
+ FADE = 36  # rows after which a part lies as if there were none before it
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _beside(points, known):
+     """The nearest point of the next row for each point: its column, -1 where there is none, and
+     how far along the sheet the place straight across lies beyond it."""
+diff --git a/sheetwalk/unroll.py b/sheetwalk/unroll.py
+index 7bf76f3..df7e48e 100644
+--- a/sheetwalk/unroll.py
++++ b/sheetwalk/unroll.py
+@@ -45,7 +45,7 @@ NEAR, FEWEST = 5.0, 0.1  # width in points and share of the points on a sheet ar
+ FOLDER = "windings"
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def nearest_sheet(mask, points, normals, reach):
+     """Signed way along the normal to the middle of the nearest predicted sheet, NaN where none is in reach."""
+     rows, columns = points.shape[:2]
+-- 
+2.55.0.windows.1
+

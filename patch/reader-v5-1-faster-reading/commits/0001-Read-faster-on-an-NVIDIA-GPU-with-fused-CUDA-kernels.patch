@@ -1,0 +1,654 @@
+From 702c90552833bbeb288b1a6d890c2ca05ae1edad Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:31:36 +0100
+Subject: [PATCH 1/6] Read faster on an NVIDIA GPU with fused CUDA kernels
+
+The steps between the convolutions become small CUDA kernels, compiled at start-up by the NVRTC that ships with PyTorch. The grey scaling uses a table per tile, and the next batch is prepared while one is read. The tiles stay the same, a grey level can round differently. Without NVRTC, or with an older PyTorch, it says so and reads with the plain network.
+---
+ src/reader_v5/cli.py     |   2 +
+ src/reader_v5/fast.py    | 314 +++++++++++++++++++++++++++++++++++++++
+ src/reader_v5/infer.py   |  70 +++++++--
+ src/reader_v5/network.py |  48 ++++--
+ tests/test_fast.py       |  77 ++++++++++
+ 5 files changed, 485 insertions(+), 26 deletions(-)
+ create mode 100644 src/reader_v5/fast.py
+ create mode 100644 tests/test_fast.py
+
+diff --git a/src/reader_v5/cli.py b/src/reader_v5/cli.py
+index 4dfcc0b..2e13043 100644
+--- a/src/reader_v5/cli.py
++++ b/src/reader_v5/cli.py
+@@ -261,6 +261,8 @@ def main(argv: list[str] | None = None) -> None:
+         args.device = "cuda" if torch.cuda.is_available() else "cpu"
+         if args.device == "cpu":
+             print("PyTorch sees no GPU, reading on the CPU. This is slow; see pytorch.org for the CUDA build.")
++    if args.device.startswith("cuda:"):
++        torch.cuda.set_device(args.device)      # the kernels are compiled for the current GPU
+     args.run(args)
+ 
+ 
+diff --git a/src/reader_v5/fast.py b/src/reader_v5/fast.py
+new file mode 100644
+index 0000000..940ca0a
+--- /dev/null
++++ b/src/reader_v5/fast.py
+@@ -0,0 +1,314 @@
++"""The same network with the same weights, computed with less memory traffic on an NVIDIA GPU.
++
++More than half of the time of a pass goes into steps between the convolutions: normalisation in float32, activation, casts,
++depth pooling. Here each of these groups is one small CUDA kernel, compiled at start-up by the NVRTC that ships with PyTorch.
++"""
++from __future__ import annotations
++
++import functools
++import os
++import sys
++
++import torch
++import torch.nn as nn
++
++from . import network as net
++
++SOURCE = r"""
++typedef unsigned short half_t;
++__device__ __forceinline__ float up(half_t h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
++__device__ __forceinline__ half_t down(float f) { half_t h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
++
++__device__ __forceinline__ float4 up4(const half_t* p) {
++    unsigned long long u = *(const unsigned long long*)p;
++    return make_float4(up((half_t)u), up((half_t)(u >> 16)), up((half_t)(u >> 32)), up((half_t)(u >> 48)));
++}
++
++// Tensors are (samples, rows, C) and C is a multiple of 4. A thread stays on 4 channels and walks down the rows, `lanes` threads
++// share the same channels.
++// part: (samples, chunks, C, 2) sums and sums of squares
++extern "C" __global__ void moments(const half_t* x, float* part, int rows, int C, int lanes, int steps) {
++    __shared__ float4 s[256], q[256];
++    int t = threadIdx.x, n = C / 4, c = t % n;
++    const half_t* p = x + ((size_t)blockIdx.y * rows) * C + 4 * c;
++    float4 a = make_float4(0, 0, 0, 0), b = a;
++    int r = blockIdx.x * lanes * steps + t / n;
++    for (int k = 0; k < steps && r < rows; ++k, r += lanes) {
++        float4 v = up4(p + (size_t)r * C);
++        a.x += v.x; a.y += v.y; a.z += v.z; a.w += v.w;
++        b.x += v.x * v.x; b.y += v.y * v.y; b.z += v.z * v.z; b.w += v.w * v.w;
++    }
++    s[t] = a; q[t] = b;
++    __syncthreads();
++    if (t < n) {
++        for (int l = 1; l < lanes; ++l) {
++            float4 v = s[t + l * n], w = q[t + l * n];
++            a.x += v.x; a.y += v.y; a.z += v.z; a.w += v.w;
++            b.x += w.x; b.y += w.y; b.z += w.z; b.w += w.w;
++        }
++        float* o = part + 2 * (((size_t)blockIdx.y * gridDim.x + blockIdx.x) * C + 4 * c);
++        o[0] = a.x; o[1] = b.x; o[2] = a.y; o[3] = b.y; o[4] = a.z; o[5] = b.z; o[6] = a.w; o[7] = b.w;
++    }
++}
++
++// factor: (samples, C, 2) so that the normalised value is x * factor[0] + factor[1]
++extern "C" __global__ void factors(const float* part, const float* weight, const float* bias, float* factor, int chunks, int rows,
++                                   int C, int groups, int lanes) {
++    __shared__ double s[1024], q[1024];
++    int t = threadIdx.x, c = t % C, b = blockIdx.x, size = C / groups;
++    double a = 0, d = 0;
++    for (int k = t / C; k < chunks; k += lanes) { const float* p = part + 2 * (((size_t)b * chunks + k) * C + c); a += p[0]; d += p[1]; }
++    s[t] = a; q[t] = d;
++    __syncthreads();
++    if (t < C) {
++        a = d = 0;
++        for (int i = c / size * size, e = i + size; i < e; ++i) for (int l = 0; l < lanes; ++l) { a += s[i + l * C]; d += q[i + l * C]; }
++        double n = (double)rows * size, mean = a / n, var = d / n - mean * mean, f = weight[c] / sqrt((var > 0 ? var : 0) + 1e-5);
++        factor[2 * (b * C + c)] = (float)f;
++        factor[2 * (b * C + c) + 1] = (float)(bias[c] - mean * f);
++    }
++}
++
++// act: 0 none, 1 SiLU, 2 leaky ReLU (0.01)
++__device__ __forceinline__ unsigned long long finish(float v, float f, float g, int act) {
++    v = v * f + g;
++    if (act == 1) v = v / (1.0f + expf(-v));
++    else if (act == 2 && v < 0) v *= 0.01f;
++    return down(v);
++}
++
++extern "C" __global__ void apply(const half_t* x, half_t* y, const float* factor, int rows, int C, int lanes, int steps, int act) {
++    int t = threadIdx.x, n = C / 4, c = 4 * (t % n);
++    size_t at = ((size_t)blockIdx.y * rows) * C + c;
++    const float* f = factor + 2 * (blockIdx.y * C + c);
++    float4 A = *(const float4*)f, B = *(const float4*)(f + 4);
++    int r = blockIdx.x * lanes * steps + t / n;
++    for (int k = 0; k < steps && r < rows; ++k, r += lanes) {
++        float4 v = up4(x + at + (size_t)r * C);
++        *(unsigned long long*)(y + at + (size_t)r * C) =
++            finish(v.x, A.x, A.y, act) | finish(v.y, A.z, A.w, act) << 16 | finish(v.z, B.x, B.y, act) << 32 | finish(v.w, B.z, B.w, act) << 48;
++    }
++}
++
++// Convolution over 3 layers. x: (samples, D, pixels, C), w: (M, 3, C), offset: (D, M), y: (samples, D, pixels, M)
++// A thread makes one output channel of 4 pixels, so that it reads the weights once for all of them.
++extern "C" __global__ void column(const half_t* x, const half_t* w, const float* offset, half_t* y, int pixels, int D, int C, int M) {
++    int i = threadIdx.x + blockIdx.x * blockDim.x;
++    if (i >= pixels / 4 * M) return;
++    int m = i % M, p = i / M * 4;
++    const half_t* in = x + ((size_t)blockIdx.y * D * pixels + p) * C;
++    half_t* o = y + ((size_t)blockIdx.y * D * pixels + p) * M + m;
++    const half_t* k = w + (size_t)m * 3 * C;
++    size_t dx = (size_t)pixels * C, dy = (size_t)pixels * M;
++    float last[4] = {0, 0, 0, 0}, here[4] = {0, 0, 0, 0}, next[4] = {0, 0, 0, 0};       // sums for the layers d - 1, d and d + 1
++    for (int d = 0; d <= D; ++d) {
++        if (d < D) for (int c = 0; c < C; c += 4) {
++            float4 a = up4(k + c), b = up4(k + C + c), e = up4(k + 2 * C + c);
++            for (int j = 0; j < 4; ++j) {
++                float4 v = up4(in + d * dx + j * C + c);
++                next[j] += v.x * a.x + v.y * a.y + v.z * a.z + v.w * a.w;
++                here[j] += v.x * b.x + v.y * b.y + v.z * b.z + v.w * b.w;
++                last[j] += v.x * e.x + v.y * e.y + v.z * e.z + v.w * e.w;
++            }
++        }
++        for (int j = 0; j < 4; ++j) {
++            if (d) o[(d - 1) * dy + j * M] = down(last[j] + offset[(d - 1) * M + m]);
++            last[j] = here[j]; here[j] = next[j]; next[j] = 0;
++        }
++    }
++}
++
++// Attention over the layers. x: (samples, D, pixels, C), y: (samples, D, pixels, M), the score of a head is w (heads, M) times y plus bias.
++// One thread per pixel and head. out: (samples, pixels, 2 C) weighted sum and maximum; stat: (samples, 2 heads, pixels) mean and variance of the depth
++extern "C" __global__ void pool(const half_t* x, const half_t* y, const float* w, const float* bias, half_t* out, float* stat,
++                                int pixels, int D, int C, int M, int heads) {
++    int i = threadIdx.x + blockIdx.x * blockDim.x;
++    if (i >= pixels * heads) return;
++    int h = i % heads, p = i / heads, b = blockIdx.y, n = C / heads;
++    const half_t* ys = y + ((size_t)b * D * pixels + p) * M;
++    const half_t* xs = x + ((size_t)b * D * pixels + p) * C + h * n;
++    half_t* o = out + ((size_t)b * pixels + p) * 2 * C + h * n;
++    size_t dy = (size_t)pixels * M, dx = (size_t)pixels * C;
++    float a[32], top = -1e30f, sum = 0, m = 0, v = 0, dz = 2.0f / (D - 1);
++    for (int d = 0; d < D; ++d) {
++        float s = bias[h];
++        for (int c = 0; c < M; c += 4) {
++            float4 u = up4(ys + d * dy + c), k = *(const float4*)(w + h * M + c);
++            s += u.x * k.x + u.y * k.y + u.z * k.z + u.w * k.w;
++        }
++        a[d] = s; top = s > top ? s : top;
++    }
++    for (int d = 0; d < D; ++d) { a[d] = expf(a[d] - top); sum += a[d]; }
++    for (int d = 0; d < D; ++d) { a[d] /= sum; m += a[d] * (d * dz - 1); }
++    for (int d = 0; d < D; ++d) { float e = d * dz - 1 - m; v += a[d] * e * e; }
++    for (int c = 0; c < n; ++c) {
++        float s = 0, u = -1e30f;
++        for (int d = 0; d < D; ++d) { float k = up(xs[d * dx + c]); s += a[d] * k; u = k > u ? k : u; }
++        o[c] = down(s); o[C + c] = down(u);
++    }
++    stat[((size_t)b * 2 * heads + h) * pixels + p] = m;
++    stat[((size_t)b * 2 * heads + heads + h) * pixels + p] = v;
++}
++
++// linear interpolation between layers, dz: (samples, pixels)
++extern "C" __global__ void refocus(const float* x, const float* dz, half_t* y, int pixels, int D, int out) {
++    int p = threadIdx.x + blockIdx.x * blockDim.x, b = blockIdx.y;
++    if (p >= pixels) return;
++    const float* in = x + (size_t)b * D * pixels + p;
++    half_t* o = y + (size_t)b * out * pixels + p;
++    float shift = dz[(size_t)b * pixels + p] + 0.5f * (D - 1) - 0.5f * (out - 1);
++    for (int k = 0; k < out; ++k) {
++        float z = fminf(fmaxf(k + shift, 0.0f), D - 1.0f);
++        int i = (int)z, j = i + 1 < D ? i + 1 : i;
++        float f = z - i;
++        o[(size_t)k * pixels] = down(in[(size_t)i * pixels] * (1 - f) + in[(size_t)j * pixels] * f);
++    }
++}
++"""
++
++
++def compile_kernels():
++    set_home = "torch.utils.cpp_extension" not in sys.modules and "CUDA_HOME" not in os.environ
++    if set_home:
++        os.environ["CUDA_HOME"] = sys.prefix      # PyTorch asks for it to find headers, none are needed here
++    try:
++        from torch.cuda._utils import _cuda_load_module, _nvrtc_compile
++
++        return _cuda_load_module(_nvrtc_compile(SOURCE, "moments")[0])
++    finally:
++        if set_home:
++            os.environ.pop("CUDA_HOME", None)
++
++
++class Norm(nn.Module):
++    """Group or instance normalisation together with the activation that follows it."""
++
++    def __init__(self, k, old: nn.Module, act: int, inplace: bool):
++        super().__init__()
++        self.k, self.act, self.inplace = k, act, inplace
++        self.c = old.weight.numel()
++        self.groups = getattr(old, "num_groups", self.c)
++        self.weight, self.bias = old.weight, old.bias
++        self.lanes = max(1, 1024 // self.c)      # 256 threads, 4 channels each
++
++    def forward(self, x):
++        b, c, lanes = x.shape[0], self.c, self.lanes
++        x = x.to(torch.float16).contiguous(memory_format=torch.channels_last_3d if x.ndim == 5 else torch.channels_last)
++        rows = x[0, 0].numel()
++        steps = max(16, -(-rows // (lanes * 256)))
++        chunks = -(-rows // (lanes * steps))
++        part = torch.empty(b, chunks, c, 2, device=x.device)
++        factor = torch.empty(b, c, 2, device=x.device)
++        block = (lanes * c // 4, 1, 1)
++        self.k.moments((chunks, b, 1), block, [x, part, rows, c, lanes, steps])
++        self.k.factors((b, 1, 1), (c, 1, 1), [part, self.weight, self.bias, factor, chunks, rows, c, self.groups, 1])
++        y = x if self.inplace else torch.empty_like(x)
++        self.k.apply((chunks, b, 1), block, [x, y, factor, rows, c, lanes, steps, self.act])
++        return y
++
++
++def _pool(k, x, y, score: nn.Conv3d):
++    """Every head scores the layers from y and picks its share of the channels of x."""
++    b, c, d, h, w = x.shape
++    heads, m = score.weight.shape[:2]
++    out = torch.empty(b, 2 * c, h, w, dtype=torch.float16, device=x.device, memory_format=torch.channels_last)
++    stat = torch.empty(b, 2 * heads, h, w, device=x.device)
++    k.pool((-(-h * w * heads // 256), b, 1), (256, 1, 1), [x, y, score.weight, score.bias, out, stat, h * w, d, c, m, heads])
++    return out, stat
++
++
++class Pool(nn.Module):
++    """DepthPool with few kernels: the depth coordinates become a constant per layer instead of two more channels."""
++
++    def __init__(self, k, old: net.DepthPool):
++        super().__init__()
++        self.k, self.proj, self.stats = k, old.proj, old.stats
++        first, self.norm, _, self.score = old.attn_conv
++        w = first.weight.float()[..., 0, 0]                                # (M, C + 2, 3)
++        self.last = w[:, -2:]
++        self.register_buffer("weight", w[:, :-2].transpose(1, 2).half().contiguous(), persistent=False)
++        self.score.float().to(memory_format=torch.contiguous_format)
++        self.offset = {}
++
++    def forward(self, x):
++        b, c, d, h, w = x.shape
++        if d not in self.offset:
++            z = torch.linspace(-1, 1, d, device=x.device)
++            with torch.autocast("cuda", enabled=False):
++                self.offset[d] = nn.functional.conv1d(torch.stack([z, z * z])[None], self.last, padding=1)[0].T.contiguous()
++        x = x.contiguous(memory_format=torch.channels_last_3d)
++        m = len(self.weight)
++        assert h * w % 4 == 0
++        y = torch.empty(b, m, d, h, w, dtype=torch.float16, device=x.device, memory_format=torch.channels_last_3d)
++        self.k.column((-(-h * w // 4 * m // 256), b, 1), (256, 1, 1), [x, self.weight, self.offset[d], y, h * w, d, c, m])
++        out, stat = _pool(self.k, x, self.norm(y), self.score)
++        return self.proj(out) + self.stats(net.depth_stats(*stat.chunk(2, 1)).to(x.dtype))
++
++
++class Fusion(nn.Module):
++    """The depth fusion of the planar reader, which is a depth pool with one head."""
++
++    def __init__(self, k, old: net._DepthFusion):
++        super().__init__()
++        self.k, self.features, self.score = k, old.features, old.attention_logits.float().to(memory_format=torch.contiguous_format)
++
++    def forward(self, x):
++        f = self.features(x)
++        return _pool(self.k, f, f, self.score)[0]
++
++
++class Focus(nn.Module):
++    """AutoFocus that only interpolates along the depth, the one direction in which it moves anything."""
++
++    def __init__(self, k, old: net.AutoFocus):
++        super().__init__()
++        self.k, self.old = k, old
++
++    def offset_and_side(self, x):
++        return self.old.offset_and_side(x)
++
++    def forward(self, x):
++        dz, side = self.old.offset_and_side(x)
++        b, _, d, h, w = x.shape
++        y = torch.empty(b, 1, self.old.d_out, h, w, dtype=torch.float16, device=x.device)
++        self.k.refocus((-(-h * w // 256), b, 1), (256, 1, 1), [x.float().contiguous(), dz.float().contiguous(), y, h * w, d, self.old.d_out])
++        return y, dz, side
++
++
++NORMS, CONVS = (nn.GroupNorm, nn.InstanceNorm2d, nn.InstanceNorm3d), (nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d)
++
++
++WHOLE = {net.DepthPool: Pool, net._DepthFusion: Fusion, net.AutoFocus: Focus}
++
++
++def _swap(k, m: nn.Module) -> None:
++    names = list(m._modules)
++    for i, name in enumerate(names):
++        child = m._modules[name]
++        if isinstance(child, NORMS):
++            after = m._modules[names[i + 1]] if i + 1 < len(names) else None
++            act = 1 if isinstance(after, nn.SiLU) else 2 if isinstance(after, nn.LeakyReLU) else 0
++            if act:
++                m._modules[names[i + 1]] = nn.Identity()
++            m._modules[name] = Norm(k, child, act, inplace=i > 0 and isinstance(m._modules[names[i - 1]], CONVS))
++        elif isinstance(child, CONVS):
++            child.to(dtype=torch.float16, memory_format=torch.channels_last_3d if isinstance(child, nn.Conv3d) else torch.channels_last)
++        else:
++            _swap(k, child)
++            if type(child) in WHOLE:
++                m._modules[name] = WHOLE[type(child)](k, child)
++
++
++def accelerate(model: net.ReaderV5) -> net.ReaderV5:
++    """Changes the model in place. It then only reads, cannot be trained, and must stay on the GPU it is on."""
++    _swap(compile_kernels(), model)
++    for name in ("forward", "side"):
++        fn = getattr(model, name)
++
++        @functools.wraps(fn)
++        def wrapped(*args, _fn=fn, **kwargs):
++            with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
++                return _fn(*args, **kwargs)
++
++        setattr(model, name, wrapped)
++    return model
+diff --git a/src/reader_v5/infer.py b/src/reader_v5/infer.py
+index b228535..eb979e4 100644
+--- a/src/reader_v5/infer.py
++++ b/src/reader_v5/infer.py
+@@ -12,10 +12,8 @@ from .network import LAYERS, ReaderV5
+ TILE = 384
+ 
+ 
+-def normalise(patch: np.ndarray) -> np.ndarray:
+-    """Clip to the 1st and 99th percentile, centre on the median, scale by the MAD. Empty voxels (0) stay 0 and do not count."""
+-    a = patch.astype(np.float32)
+-    s = a.reshape(-1)[::23]
++def _scaling(patch: np.ndarray) -> tuple:
++    s = patch.reshape(-1)[::23].astype(np.float32)
+     filled = s[s > 0]
+     masked = filled.size >= 64
+     q = filled if masked else s
+@@ -23,13 +21,43 @@ def normalise(patch: np.ndarray) -> np.ndarray:
+     q = np.clip(q, lo, hi)
+     med = np.median(q)
+     scale = 1.4826 * np.median(np.abs(q - med))
+-    scale = scale if scale > 1e-6 else max(float(q.std()), 1.0)
++    return lo, hi, med, scale if scale > 1e-6 else max(float(q.std()), 1.0), masked
++
++
++def _rescale(a: np.ndarray, lo, hi, med, scale, masked) -> np.ndarray:
+     out = (np.clip(a, lo, hi) - med) / scale
+     if masked:
+         out[a <= 0] = 0
+     return out.astype(np.float32)
+ 
+ 
++def normalise(patch: np.ndarray) -> np.ndarray:
++    """Clip to the 1st and 99th percentile, centre on the median, scale by the MAD. Empty voxels (0) stay 0 and do not count."""
++    return _rescale(patch.astype(np.float32), *_scaling(patch))
++
++
++def _pack(tiles: list[np.ndarray], device: str) -> tuple:
++    """Normalised tiles. For the GPU: the grey values as they are, and what each of the 256 values becomes in each tile."""
++    if not str(device).startswith("cuda") or tiles[0].dtype != np.uint8:
++        return (torch.from_numpy(np.stack([normalise(t) for t in tiles])[:, None]),)
++    grey = torch.empty((len(tiles), 1, *tiles[0].shape), dtype=torch.uint8, pin_memory=True)      # filled by NumPy: Tensor.pin_memory() starts many threads
++    np.stack(tiles, out=grey.numpy()[:, 0])
++    tables = np.stack([_rescale(np.arange(256, dtype=np.float32), *_scaling(t)) for t in tiles])
++    return grey, torch.from_numpy(tables)
++
++
++def _unpack(packed: tuple, device: str) -> torch.Tensor:
++    x, *tables = (p.to(device, non_blocking=True) for p in packed)
++    if not tables:
++        return x
++    first = torch.arange(len(x), device=device, dtype=torch.int32).view(-1, 1, 1, 1, 1) * 256
++    return tables[0].view(-1).index_select(0, (x.int() + first).view(-1)).view(x.shape)
++
++
++def _filled(tile: np.ndarray) -> bool:
++    return bool(tile[len(tile) // 2].any() or tile.any())
++
++
+ def centre_layers(stack: np.ndarray) -> np.ndarray:
+     """The 21 layers around the surface (layer D // 2). Thinner stacks are filled up by repeating the outer layers."""
+     d, half = stack.shape[0], LAYERS // 2
+@@ -65,25 +93,37 @@ def _read_once(model: ReaderV5, stack: np.ndarray, overlap: float, batch_size: i
+     pad = ((0, 0), (0, max(0, TILE - h)), (0, max(0, TILE - w)))
+     s = np.pad(stack, pad, mode="reflect") if pad[1][1] or pad[2][1] else stack
+     stride = max(32, int(round(TILE * (1 - overlap))))
+-    tiles = [(y, x) for y in _starts(s.shape[1], stride) for x in _starts(s.shape[2], stride) if s[:, y : y + TILE, x : x + TILE].any()]
++    cut = lambda y, x: s[:, y : y + TILE, x : x + TILE]
++    tiles = [(y, x) for y in _starts(s.shape[1], stride) for x in _starts(s.shape[2], stride) if _filled(cut(y, x))]
+     ink, dz, weight = (np.zeros(s.shape[1:], np.float32) for _ in range(3))
+     win = _window()
+     batches = [tiles[i : i + batch_size] for i in range(0, len(tiles), batch_size)]
+-    prepare = lambda b: np.stack([normalise(s[:, y : y + TILE, x : x + TILE]) for y, x in b])[:, None]
++    prepare = lambda b: _pack([cut(y, x) for y, x in b], device)
++
++    def add(b, p, o, done):
++        if done:
++            done.synchronize()
++        for (y, x), pj, oj in zip(b, p.numpy(), o.numpy()):
++            at = np.s_[y : y + TILE, x : x + TILE]
++            ink[at] += pj * win
++            dz[at] += oj * win
++            weight[at] += win
++
++    running = []        # batches the GPU still works on while the previous one is added to the map
+     with ThreadPoolExecutor(4) as pool:
+         waiting = [pool.submit(prepare, b) for b in batches[:4]]
+         for k, b in enumerate(batches):
+-            x_in = torch.from_numpy(waiting.pop(0).result()).to(device)
++            x_in = _unpack(waiting.pop(0).result(), device)
+             if k + 4 < len(batches):
+                 waiting.append(pool.submit(prepare, batches[k + 4]))
+             with _amp(device):
+                 logit, off = model(x_in)
+-            p, o = torch.sigmoid(logit.float())[:, 0].cpu().numpy(), off.float()[:, 0].cpu().numpy()
+-            for j, (y, x) in enumerate(b):
+-                at = np.s_[y : y + TILE, x : x + TILE]
+-                ink[at] += p[j] * win
+-                dz[at] += o[j] * win
+-                weight[at] += win
++            p, o = (m[:, 0].to("cpu", non_blocking=True) for m in (torch.sigmoid(logit.float()), off.float()))
++            running.append((b, p, o, torch.cuda.current_stream(x_in.device).record_event() if x_in.is_cuda else None))
++            if len(running) > 1:
++                add(*running.pop(0))
++        for r in running:
++            add(*r)
+     weight = np.maximum(weight, 1e-6)
+     return (ink / weight)[:h, :w], (dz / weight)[:h, :w]
+ 
+@@ -121,7 +161,7 @@ def find_direction(model: ReaderV5, stack: np.ndarray, *, samples: int = 12, dev
+         return False, 0.5, 0.5
+     score = []
+     for flip in (1, -1):
+-        x = torch.from_numpy(np.stack([normalise(t[::flip]) for t in tiles])[:, None]).to(device)
++        x = _unpack(_pack([t[::flip] for t in tiles], device), device)
+         with _amp(device):
+             score.append(float(torch.sigmoid(model.side(x)).mean()))
+     return score[1] > score[0], score[0], score[1]
+diff --git a/src/reader_v5/network.py b/src/reader_v5/network.py
+index bcca047..6d5c801 100644
+--- a/src/reader_v5/network.py
++++ b/src/reader_v5/network.py
+@@ -105,7 +105,7 @@ class _Res3D(nn.Module):
+         )
+ 
+     def forward(self, x):
+-        return x + self.net(x)
++        return self.net(x).add_(x)
+ 
+ 
+ class _Res2D(nn.Module):
+@@ -117,7 +117,7 @@ class _Res2D(nn.Module):
+         )
+ 
+     def forward(self, x):
+-        return x + self.net(x)
++        return self.net(x).add_(x)
+ 
+ 
+ class _Wide2D(nn.Module):
+@@ -136,6 +136,14 @@ class _Wide2D(nn.Module):
+         return x + self.gamma * self.pw2(self.act(self.pw1(self.norm(self.dw(x)))))
+ 
+ 
++def depth_stats(m: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
++    """Mean and variance of the chosen depth, its roughness and its slope."""
++    r = (m - F.avg_pool2d(m, 5, 1, 2)).abs()
++    dx = F.pad(m[..., 1:] - m[..., :-1], (0, 1, 0, 0))
++    dy = F.pad(m[:, :, 1:] - m[:, :, :-1], (0, 0, 0, 1))
++    return torch.cat([m, v, r, torch.sqrt(dx * dx + dy * dy + 1e-6)], 1)
++
++
+ class DepthPool(nn.Module):
+     """Turns a 3D feature map into a 2D one: four attention heads choose the layers, instead of averaging them."""
+ 
+@@ -158,10 +166,7 @@ class DepthPool(nn.Module):
+         out = self.proj(torch.cat([picked, x.max(2).values], 1))
+         m = (a * z).sum(2)
+         v = (a * (z - m.unsqueeze(2)) ** 2).sum(2)
+-        r = (m - F.avg_pool2d(m, 5, 1, 2)).abs()
+-        dx = F.pad(m[..., 1:] - m[..., :-1], (0, 1, 0, 0))
+-        dy = F.pad(m[:, :, 1:] - m[:, :, :-1], (0, 0, 0, 1))
+-        return out + self.stats(torch.cat([m, v, r, torch.sqrt(dx * dx + dy * dy + 1e-6)], 1).to(x.dtype))
++        return out + self.stats(depth_stats(m, v).to(x.dtype))
+ 
+ 
+ class _Up2D(nn.Module):
+@@ -203,6 +208,7 @@ class VolumetricReader(nn.Module):
+     def forward(self, x):
+         f1 = self.stem3d(x)
+         f2 = self.enc2(self.down2(f1))
++        f1 = self.zpool1(f1)        # pooled early, so that the large 3D map does not stay in memory
+         f3 = self.enc3(self.down3(f2))
+         f4 = self.enc4(self.down4(f3))
+         s5 = self.enc5_2d(self.down5(f4).squeeze(2))
+@@ -210,7 +216,7 @@ class VolumetricReader(nn.Module):
+         y = self.dec4(y, self.zpool4(f4))
+         y = self.dec3(y, self.zpool3(f3))
+         y = self.dec2(y, self.zpool2(f2))
+-        return self.head(self.dec1(y, self.zpool1(f1)))
++        return self.head(self.dec1(y, f1))
+ 
+ 
+ # --------------------------------------------------------------------------- planar reader (the Reader V3 architecture)
+@@ -354,10 +360,30 @@ class ReaderV5(nn.Module):
+         return 0.5 * (self.focus_volumetric.offset_and_side(x)[1].float() + self.focus_planar.offset_and_side(x)[1].float())
+ 
+ 
+-def load_reader(path: str | Path, device: str = "cuda") -> ReaderV5:
++def load_reader(path: str | Path, device: str = "cuda", fast: bool = True) -> ReaderV5:
++    """Load a checkpoint; fast=True uses the fused CUDA kernels when possible, fast=False gives the trainable plain network."""
+     ck = torch.load(str(path), map_location="cpu", weights_only=True)
+     if ck.get("format") != "reader-v5":
+         raise ValueError(f"{path} is not a Reader V5 checkpoint")
+-    model = ReaderV5(ck["w_volumetric"], ck["w_plain"])
+-    model.load_state_dict(ck["state_dict"], strict=True)
+-    return model.float().eval().to(device)
++
++    def build() -> ReaderV5:
++        m = ReaderV5(ck["w_volumetric"], ck["w_plain"])
++        m.load_state_dict(ck["state_dict"], strict=True)
++        return m.float().eval().to(device)
++
++    model = build()
++    if (
++        fast
++        and str(device).startswith("cuda")
++        and not torch.version.hip
++        and torch.cuda.get_device_properties(device).major >= 7
++        and torch.device(device).index in (None, torch.cuda.current_device())
++    ):
++        from .fast import accelerate
++
++        try:
++            accelerate(model)
++        except Exception as e:      # an older PyTorch or no NVRTC: the plain network reads the same, only slower
++            print(f"reading without the faster kernels ({type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''})")
++            model = build()
++    return model
+diff --git a/tests/test_fast.py b/tests/test_fast.py
+new file mode 100644
+index 0000000..61e93fc
+--- /dev/null
++++ b/tests/test_fast.py
+@@ -0,0 +1,77 @@
++"""The fast path must read the same as the plain network."""
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from reader_v5 import fast, infer
++from reader_v5.infer import _rescale, _scaling, _starts, _window, normalise
++from reader_v5.network import LAYERS, PlanarReader, ReaderV5, load_reader
++
++
++def make_tile(kind: str) -> np.ndarray:
++    tile = np.random.default_rng(0).integers(1, 255, (LAYERS, 96, 96), np.uint8)
++    if kind == "zero_cols":
++        tile[:, :, :40] = 0
++    elif kind == "zeros":
++        tile[:] = 0
++    elif kind == "const7":
++        tile[:] = 7
++    elif kind == "outliers":
++        tile[:] = 100
++        tile[0, 0, :5], tile[1, 10, :5] = 250, 1
++    return tile
++
++
++@pytest.mark.parametrize("kind", ["random", "zero_cols", "zeros", "const7", "outliers"])
++def test_grey_table_equals_normalise(kind):
++    tile = make_tile(kind)
++    table = _rescale(np.arange(256, dtype=np.float32), *_scaling(tile))
++    assert np.array_equal(table[tile], normalise(tile))
++
++
++def test_overlapping_batches_are_blended_like_one_by_one(monkeypatch):
++    monkeypatch.setattr(infer, "TILE", 64)
++    model = lambda x: (x.mean(2) + 1, x[:, :, 10])
++    stack = np.random.default_rng(1).integers(1, 255, (LAYERS, 150, 170), np.uint8)
++    stack[:, :80, :80] = 0
++    one, four = (infer._read_once(model, stack, 0.5, b, "cpu") for b in (1, 4))
++    ink, weight, win = np.zeros((150, 170), np.float32), np.zeros((150, 170), np.float32), _window()
++    for y in _starts(150, 32):
++        for x in _starts(170, 32):
++            at = np.s_[y : y + 64, x : x + 64]
++            if stack[(slice(None), *at)].any():
++                ink[at] += torch.sigmoid(model(torch.from_numpy(normalise(stack[(slice(None), *at)]))[None, None])[0])[0, 0].numpy() * win
++                weight[at] += win
++    assert np.allclose(one, four, atol=1e-6) and np.allclose(one[0], ink / np.maximum(weight, 1e-6), atol=1e-6)
++    assert one[0][10, 10] == 0
++
++
++@pytest.mark.skipif(not torch.cuda.is_available() or bool(torch.version.hip), reason="needs an NVIDIA GPU")
++def test_fast_kernels_read_the_same():
++    torch.manual_seed(0)
++    model, x = ReaderV5().eval().cuda(), torch.randn(2, 1, LAYERS, 128, 160, device="cuda")
++    with torch.inference_mode():
++        want = [model(x), model(x[:1])]
++        fast.accelerate(model)
++        for part, (ink, dz) in zip((x, x[:1]), want):
++            got, moved = model(part)
++            assert (torch.sigmoid(got.float()) - torch.sigmoid(ink)).abs().max() < 1 / 255
++            assert (moved.float() - dz).abs().max() < 0.02
++
++
++def test_a_failed_acceleration_gives_the_plain_network(tmp_path, monkeypatch, capsys):
++    path = tmp_path / "ckpt.pt"
++    torch.save({"format": "reader-v5", "w_volumetric": 0.8, "w_plain": 0.55, "state_dict": ReaderV5().state_dict()}, path)
++
++    def broken(model):
++        model.planar = torch.nn.Identity()
++        raise RuntimeError("no kernels")
++
++    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(major=8))
++    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
++    monkeypatch.setattr(torch.nn.Module, "to", lambda self, *a, **k: self)
++    monkeypatch.setattr(fast, "accelerate", broken)
++    assert isinstance(load_reader(path, "cuda").planar, PlanarReader)
++    assert "no kernels" in capsys.readouterr().out
+-- 
+2.55.0.windows.1
+

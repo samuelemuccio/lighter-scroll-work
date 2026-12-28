@@ -1,0 +1,28 @@
+From a172e176ba8fe3a02b349461bcda43b5a5f01f44 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:17:37 +0100
+Subject: [PATCH 16/21] voxelize_objs: try the last few samples of a cell
+ instead of ruling them out
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ vesuvius/src/vesuvius/label_processing/voxelize_objs.py | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+index e422fb10..a78acbc4 100644
+--- a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
++++ b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+@@ -712,8 +712,10 @@ def _paint_cell(brick, low, label, patches, row, col, matrix, bounds, nets, step
+     while count:
+         count -= 1
+         top, bottom, left, right = rects[count]
+-        if top == bottom and left == right:
+-            _paint_sample(brick, low, label, patches, row, col, matrix, steps, top, left)
++        if (bottom - top + 1) * (right - left + 1) <= 8:  # sooner tried than ruled out
++            for i in range(top, bottom + 1):
++                for j in range(left, right + 1):
++                    _paint_sample(brick, low, label, patches, row, col, matrix, steps, i, j)
+             continue
+         middle, between = (top + bottom) // 2, (left + right) // 2
+         u, w = _position(between, steps[1]) - np.float64(col), _position(middle, steps[0]) - np.float64(row)

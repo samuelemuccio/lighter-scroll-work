@@ -1,0 +1,24 @@
+From ea8cac75a69056003c923f86085da57346723de8 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:01:15 +0100
+Subject: [PATCH 7/7] Say when the cache of numba has to be cleared
+
+---
+ sheetwalk/unroll.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/sheetwalk/unroll.py b/sheetwalk/unroll.py
+index df7e48e..0ffc5ef 100644
+--- a/sheetwalk/unroll.py
++++ b/sheetwalk/unroll.py
+@@ -45,6 +45,7 @@ NEAR, FEWEST = 5.0, 0.1  # width in points and share of the points on a sheet ar
+ FOLDER = "windings"
+ 
+ 
++# numba does not see edits to what is inlined from kernels.py, here and in contour.py: clear its cache after them
+ @nb.njit(nogil=True, cache=True)
+ def nearest_sheet(mask, points, normals, reach):
+     """Signed way along the normal to the middle of the nearest predicted sheet, NaN where none is in reach."""
+-- 
+2.55.0.windows.1
+

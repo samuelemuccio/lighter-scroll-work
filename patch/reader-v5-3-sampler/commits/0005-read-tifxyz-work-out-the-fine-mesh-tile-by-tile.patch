@@ -1,0 +1,120 @@
+From f723ef0715b21991c741aaa78e7d12d80f741012 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:37:01 +0100
+Subject: [PATCH 5/5] read-tifxyz: work out the fine mesh tile by tile
+
+The whole fine mesh took 24 bytes for every pixel of the page. At most 512 chunks of the scan stay in memory, half as many as before.
+---
+ src/reader_v5/cli.py | 37 +++++++++++++++++++++++++------------
+ tests/test_reader.py | 16 ++++++++++++++++
+ 2 files changed, 41 insertions(+), 12 deletions(-)
+
+diff --git a/src/reader_v5/cli.py b/src/reader_v5/cli.py
+index 1fe277e..30a6677 100644
+--- a/src/reader_v5/cli.py
++++ b/src/reader_v5/cli.py
+@@ -102,13 +102,25 @@ def mesh_normals(zyx: np.ndarray, ok: np.ndarray) -> np.ndarray:
+     return n.astype(np.float32)
+ 
+ 
++class Fine:
++    """scipy.ndimage.zoom(a, up, order=1) for each of the 3 components, worked out only where it is asked for: whole it takes 12 bytes for every pixel of the page."""
++
++    def __init__(self, a: np.ndarray, up: int, unit: bool = False):
++        self.a, self.unit, self.shape = a, unit, (a.shape[0] * up, a.shape[1] * up, 3)
++
++    def __getitem__(self, at) -> np.ndarray:
++        q = np.meshgrid(*(np.arange(*s.indices(n)) * ((m - 1) / (n - 1)) for s, n, m in zip(at, self.shape, self.a.shape)), indexing="ij")
++        out = np.stack([scipy.ndimage.map_coordinates(self.a[..., k], q, order=1) for k in range(3)], -1)
++        if self.unit:
++            size = np.linalg.norm(out, axis=-1, keepdims=True)
++            out = np.where(size > 1e-6, out / np.maximum(size, 1e-6), 0)
++        return out
++
++
+ def upsample_mesh(zyx, nrm, ok, up: int):
+     if up == 1:
+         return zyx, nrm, ok
+-    big = lambda a: np.stack([scipy.ndimage.zoom(a[..., k], up, order=1) for k in range(3)], -1)
+-    n = big(fill_empty(nrm, ok))
+-    size = np.linalg.norm(n, axis=-1, keepdims=True)
+-    return big(fill_empty(zyx, ok)), np.where(size > 1e-6, n / np.maximum(size, 1e-6), 0), scipy.ndimage.zoom(ok.astype(np.float32), up, order=1) > 0.999
++    return Fine(fill_empty(zyx, ok), up), Fine(fill_empty(nrm, ok), up, unit=True), scipy.ndimage.zoom(ok.astype(np.float32), up, order=1) > 0.999
+ 
+ 
+ def load_box(arr, lo, hi) -> np.ndarray:
+@@ -144,24 +156,19 @@ def _touched(p, n, views, chunk, limit) -> set[tuple[int, int, int]]:
+ 
+ 
+ def sample_layers(arr, zyx: np.ndarray, nrm: np.ndarray, ok: np.ndarray, block: int = 64, views=(1.0,), *,
+-                  downloads: int = 32, workers: int | None = None, max_live: int = 1024) -> dict[float, np.ndarray]:
++                  downloads: int = 32, workers: int | None = None, max_live: int = 512) -> dict[float, np.ndarray]:
+     """21 layers along the normals for every depth view, from one load of the scan.
+ 
+     A sheet is thin and tilted, so the bounding box of a page block is mostly chunks the sheet never touches, and neighbouring
+     blocks share chunks. The chunks a tile really needs are worked out first; each is fetched once, shared, and dropped after
+     its last use.
+ 
+-    downloads: parallel requests. max_live: chunks kept in memory before new ones are requested (1024 of 128^3 uint8 = 2 GB).
++    downloads: parallel requests. max_live: chunks kept in memory before new ones are requested (512 of 128^3 uint8 = 1 GB).
+     """
+     views = tuple(views)
+     h, w = ok.shape
+     out = {v: np.zeros((LAYERS, h, w), np.uint8) for v in views}
+     limit = np.array(arr.shape)
+-    inside = ((zyx[ok] >= 0) & (zyx[ok] < limit)).all(-1)
+-    if not inside.any():
+-        raise SystemExit("the mesh lies outside this scan: check that mesh, scan and --level belong together")
+-    if inside.mean() < 0.9:
+-        print(f"warning: {1 - inside.mean():.0%} of the mesh lies outside this scan")
+     chunk = np.array(getattr(arr, "chunks", None) or (128, 128, 128))
+     chunk = np.where(chunk > 512, 128, chunk)
+     ys, xs = range(0, h, block), range(0, w, block)
+@@ -175,10 +182,16 @@ def sample_layers(arr, zyx: np.ndarray, nrm: np.ndarray, ok: np.ndarray, block:
+     def plan(yx):
+         at = np.s_[yx[0]:yx[0] + block, yx[1]:yx[1] + block]
+         got = points(at)
+-        return (at, _touched(got[1], got[2], views, chunk, limit)) if got else None
++        return (at, _touched(got[1], got[2], views, chunk, limit), ((got[1] >= 0) & (got[1] < limit)).all(-1).sum()) if got else None
+ 
+     with ThreadPoolExecutor(workers) as pool:
+         jobs = [j for j in pool.map(plan, tiles, chunksize=8) if j]
++    inside = sum(j[2] for j in jobs) / max(1, np.count_nonzero(ok))
++    if not inside:
++        raise SystemExit("the mesh lies outside this scan: check that mesh, scan and --level belong together")
++    if inside < 0.9:
++        print(f"warning: {1 - inside:.0%} of the mesh lies outside this scan")
++    jobs = [j[:2] for j in jobs]
+     left = Counter(c for _, need in jobs for c in need)
+     live, lock = {}, threading.Lock()
+ 
+diff --git a/tests/test_reader.py b/tests/test_reader.py
+index 310a738..643d10b 100644
+--- a/tests/test_reader.py
++++ b/tests/test_reader.py
+@@ -225,6 +225,22 @@ def test_a_dropped_connection_is_tried_again(monkeypatch):
+         cli.load_box(Dead(), (0, 0, 0), (5, 5, 5))
+ 
+ 
++@pytest.mark.parametrize("shape, up", [((13, 9), 20), ((40, 31), 3), ((2, 57), 7)])
++def test_a_part_of_the_fine_mesh_is_the_same_as_the_whole(shape, up):
++    from scipy.ndimage import zoom
++    rng = np.random.default_rng(5)
++    zyx, nrm = rng.uniform(0, 6000, (*shape, 3)).astype(np.float32), rng.normal(size=(*shape, 3)).astype(np.float32)
++    whole = [np.stack([zoom(a[..., k], up, order=1) for k in range(3)], -1) for a in (zyx, nrm)]
++    size = np.linalg.norm(whole[1], axis=-1, keepdims=True)
++    whole[1] = np.where(size > 1e-6, whole[1] / np.maximum(size, 1e-6), 0)
++    parts = cli.upsample_mesh(zyx, nrm, np.ones(shape, bool), up)
++    h, w = whole[0].shape[:2]
++    for a, b in zip(whole, parts):
++        assert b.shape == a.shape and b[:h, :w].dtype == a.dtype
++        for at in (np.s_[:h, :w], np.s_[3:h - 1, 5:12], np.s_[h - 9:h + 40, w - 4:w + 40]):          # a tile at the border runs past it
++            assert np.array_equal(b[at], a[at])
++
++
+ def test_the_reverse_reading_takes_no_copy_of_the_page(monkeypatch):
+     from reader_v5 import infer
+     stack = np.random.default_rng(3).integers(0, 255, (LAYERS, 40, 50), np.uint8)
+-- 
+2.55.0.windows.1
+

@@ -1,0 +1,26 @@
+From 90f67b880ed39b92df0c30a5f12de10cdc80e6b5 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:57:36 +0100
+Subject: [PATCH 13/21] voxelize_objs: write whole chunks without a fill buffer
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ vesuvius/src/vesuvius/label_processing/voxelize_objs.py | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+index 0fea4047..527e3590 100644
+--- a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
++++ b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+@@ -94,6 +94,11 @@ def _write_occupied_tiles(zslice, state):
+                 tile = np.zeros((shape[0] * shape[1], *value.shape[1:]), dtype=dataset.dtype)
+                 tile[inside] = value[group]
+                 if tile.any():
++                    # A complete chunk needs no fill buffer or region copy.
++                    if (1, *shape, *value.shape[1:]) == dataset.chunks:
++                        key = (z >> level, y0 // tile_h, x0 // tile_w) + (0,) * (value.ndim - 1)
++                        dataset.write_chunk(key, tile.reshape(dataset.chunks))
++                        continue
+                     dataset[z >> level, y0:y0 + shape[0], x0:x0 + shape[1]] = (
+                         tile.reshape(*shape, *value.shape[1:]))
+ 

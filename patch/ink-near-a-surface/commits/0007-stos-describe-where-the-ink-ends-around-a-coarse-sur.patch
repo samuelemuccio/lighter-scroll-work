@@ -1,0 +1,22 @@
+From 978355c6300a336a13467088ab818c4415e6fe1b Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:25:48 +0100
+Subject: [PATCH 7/8] stos: describe where the ink ends around a coarse surface
+
+---
+ vesuvius/src/vesuvius/ink_detection/stos/README.md | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/vesuvius/src/vesuvius/ink_detection/stos/README.md b/vesuvius/src/vesuvius/ink_detection/stos/README.md
+index 928437a1..35886536 100644
+--- a/vesuvius/src/vesuvius/ink_detection/stos/README.md
++++ b/vesuvius/src/vesuvius/ink_detection/stos/README.md
+@@ -113,7 +113,7 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
+ 	--out /path/to/pred.tif
+ ```
+ 
+-Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (`--surface-margin`, default 32, selects the cells of `--step` voxels that come within that many voxels, along each axis, of a surface vertex; they are computed and stored whole, so the ink ends unevenly, at the margin or beyond it):
++Add `--output-stride 4` to predict the 3D ink around that surface instead, as a sparse OME-Zarr over the whole volume (`--surface-margin`, default 32, selects the cells of `--step` voxels that come within that many voxels, along each axis, of a surface vertex; they are computed and stored whole, so the ink ends unevenly, usually beyond the margin, but sooner where vertices lie far apart):
+ 
+ ```bash
+ uv run --extra models python -m vesuvius.ink_detection.stos.infer \

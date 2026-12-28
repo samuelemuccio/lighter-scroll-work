@@ -1,0 +1,477 @@
+diff --git a/sheetwalk/contour.py b/sheetwalk/contour.py
+index ea86308..75c0ea8 100644
+--- a/sheetwalk/contour.py
++++ b/sheetwalk/contour.py
+@@ -44,7 +44,7 @@ def _number(f, lo, h, z, centre, side, corner, turns, angle):
+     return np.inf if np.isnan(value) else value - turns - more + np.round(more)
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _follow(f, lo, h, z, centre, side, winding, start, out):
+     """The contour of one winding in one slice, through square cells of STRIDE voxels.
+ 
+@@ -83,7 +83,7 @@ def _follow(f, lo, h, z, centre, side, winding, start, out):
+     return len(out), False
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _trace(f, lo, h, z, centre, side, winding, out):
+     """One winding in one slice: number of its points in `out`, and whether it came around."""
+     start, last = 2, -np.inf
+@@ -99,7 +99,7 @@ def _trace(f, lo, h, z, centre, side, winding, out):
+     return 0, False
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _trace_slices(f, lo, h, heights, centre, side, winding, most):
+     points = np.empty((len(heights), most, 4))
+     count, around = np.zeros(len(heights), np.int64), np.zeros(len(heights), np.bool_)
+@@ -108,7 +108,7 @@ def _trace_slices(f, lo, h, heights, centre, side, winding, most):
+     return points, count, around
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _sheet_near(mask, z, line):
+     """Which points of a contour have a predicted sheet beside them."""
+     out, last = np.zeros(len(line)), len(line) - 1
+diff --git a/sheetwalk/field.py b/sheetwalk/field.py
+index 63c60d0..a341815 100644
+--- a/sheetwalk/field.py
++++ b/sheetwalk/field.py
+@@ -108,7 +108,7 @@ def turn_slope(points, axis, sense):
+     return np.stack([-(along_y * lean[:, 0] + along_x * lean[:, 1]), along_y, along_x], -1)
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _corners(points, lo, h, shape, index, share):
+     for c in range(len(points)):
+         q = np.empty(3)
+@@ -123,7 +123,7 @@ def _corners(points, lo, h, shape, index, share):
+             share[c, e] = (q[0] if u else 1 - q[0]) * (q[1] if v else 1 - q[1]) * (q[2] if w else 1 - q[2])
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _gather(index, share, values):
+     out = np.zeros(len(index))
+     for c in range(len(index)):
+diff --git a/sheetwalk/flatten.py b/sheetwalk/flatten.py
+index 7623318..83c1a9b 100644
+--- a/sheetwalk/flatten.py
++++ b/sheetwalk/flatten.py
+@@ -29,7 +29,7 @@ APART, STEEP = (
+ FADE = 36  # rows after which a part lies as if there were none before it
+ 
+ 
+-@nb.njit(nogil=True)
++@nb.njit(nogil=True, cache=True)
+ def _beside(points, known):
+     """The nearest point of the next row for each point: its column, -1 where there is none, and
+     how far along the sheet the place straight across lies beyond it."""
+diff --git a/sheetwalk/generate.py b/sheetwalk/generate.py
+index 754d3bd..eb6da0b 100644
+--- a/sheetwalk/generate.py
++++ b/sheetwalk/generate.py
+@@ -112,11 +112,9 @@ def link_slab(view, rays, others, settings):
+         both = links.join([close, rays])
+         i, j, votes = links.sheet_links(view, both, settings, first_new=len(close["origin"]))
+         # one end in the earlier shard, the other one here
+-        a, b = np.minimum(i, j), np.maximum(i, j)
+-        across = (a < len(crossing)) & (b >= len(crossing))
+-        out[f"i{number}"] = crossing[a[across]]
+-        out[f"j{number}"] = b[across] - len(crossing)
+-        out[f"votes{number}"] = votes[across]
++        out[f"i{number}"] = crossing[i]
++        out[f"j{number}"] = j - len(crossing)
++        out[f"votes{number}"] = votes
+     return out
+ 
+ 
+diff --git a/sheetwalk/links.py b/sheetwalk/links.py
+index 336c80a..f1b2cfb 100644
+--- a/sheetwalk/links.py
++++ b/sheetwalk/links.py
+@@ -34,14 +34,17 @@ def select(rays, keep):
+ 
+ 
+ def _candidates(points, ray, offsets, first_new, reach, nearest):
+-    """Pairs of rays with crossings close to each other, at least one of them from first_new on."""
++    """Pairs of rays with crossings close to each other: one before first_new, the other from there on.
++    If first_new is None, all pairs."""
+     tree = cKDTree(points)
+     pairs = []
+-    new = np.arange(first_new, len(offsets) - 1)
++    new = np.arange(first_new or 0, len(offsets) - 1)
+     ends = offsets[new], offsets[new + 1] - 1
+     for at in (ends[0], (ends[0] + ends[1]) // 2, ends[1]):
+         distance, near = tree.query(points[at], k=nearest, distance_upper_bound=reach, workers=-1)
+         found = np.isfinite(distance)
++        if first_new is not None:
++            found[found] = ray[near[found]] < first_new
+         a, b = np.repeat(new, found.sum(1)), ray[near[found]]
+         pairs.append(np.minimum(a, b) * len(offsets) + np.maximum(a, b))
+     pairs = np.unique(np.concatenate(pairs))
+@@ -75,12 +78,12 @@ def _agreeing(match, start, a, offsets, level, points, reach):
+     return i_out[:n], j_out[:n], votes[:n]
+ 
+ 
+-def sheet_links(view, rays, settings, first_new=0):
++def sheet_links(view, rays, settings, first_new=None):
+     """Pairs i, j of crossings on one sheet, and how many sheets the two rays agree on.
+ 
+-    Rays before `first_new` are only linked to later ones, not among themselves.
++    With `first_new` only those between a ray before it and one from there on.
+     """
+-    if len(rays["origin"]) <= max(first_new, 1):
++    if len(rays["origin"]) <= max(first_new or 0, 1) or first_new == 0:
+         return np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.uint8)
+     s, offsets = settings, rays["offsets"]
+     points, ray = positions(rays)
+diff --git a/sheetwalk/numbering.py b/sheetwalk/numbering.py
+index 2d1a519..e1035f9 100644
+--- a/sheetwalk/numbering.py
++++ b/sheetwalk/numbering.py
+@@ -19,8 +19,10 @@ numbers together they come out differently, and most of those that are wrong are
+ recounts tell what to trust, not what is right: a vote among them was worse than the first count.)
+ """
+ 
++import os
+ import zlib
+ from concurrent.futures import ProcessPoolExecutor
++from contextlib import contextmanager
+ from itertools import repeat
+ from multiprocessing import get_context
+ from typing import NamedTuple
+@@ -238,10 +240,25 @@ def find_sense(folders, axis, pool, log=print):
+     return max(share, key=share.get), dict(slabs=len(best), share=share)
+ 
+ 
++@contextmanager
++def _workers():
++    """Processes that count. None of them multiplies matrices, but as numpy is loaded its library for that takes
++    memory for a thread on every core, on Windows more than 1 GB in each process with 24 cores."""
++    key = "OPENBLAS_NUM_THREADS"
++    asked = os.environ.get(key)
++    os.environ[key] = asked or "1"
++    try:
++        with ProcessPoolExecutor(WORKERS, mp_context=get_context("spawn")) as pool:
++            yield pool
++    finally:
++        if asked is None:
++            del os.environ[key]
++
++
+ def number(scroll, out, names, recounts=RECOUNTS, log=print):
+     """Number the crossings of all shards and write the rays. Returns facts for the manifest."""
+     folders, axis = [out / name for name in names], scroll.axis
+-    with ProcessPoolExecutor(WORKERS, mp_context=get_context("spawn")) as pool:
++    with _workers() as pool:
+         found, around = find_sense(folders, axis, pool, log)
+         sense = scroll.facts.get("sense") or found
+         if sense != found and around["share"][found] > CLEAR:
+diff --git a/sheetwalk/solver.py b/sheetwalk/solver.py
+index 4860011..6ba7334 100644
+--- a/sheetwalk/solver.py
++++ b/sheetwalk/solver.py
+@@ -48,6 +48,60 @@ def bundle(u, v, d, w, count):
+     return pair // count, pair % count, key[:n] % SPAN - SPAN // 2, w[:n].copy()
+ 
+ 
++@nb.njit(cache=True)
++def _renumbered(u, v, d, w, new, shift, joined, count):
++    """The keys, see `bundle`, and weights of bundled links after clusters were joined: those between two clusters
++    that stayed as they were, still in order, and the others, in the order they had."""
++    same, same_w = np.empty(len(u), np.int64), np.empty(len(u))
++    other, other_w, m, n = np.empty(len(u), np.int64), np.empty(len(u)), 0, 0
++    for i in range(len(u)):
++        p, q, step = new[u[i]], new[v[i]], d[i] - (shift[v[i]] - shift[u[i]])
++        if p == q:
++            continue
++        if p > q:
++            p, q, step = q, p, -step
++        key = (p * count + q) * SPAN + step + SPAN // 2
++        if joined[p] or joined[q]:
++            other[n], other_w[n] = key, w[i]
++            n += 1
++        else:
++            same[m], same_w[m] = key, w[i]
++            m += 1
++    return same[:m], same_w[:m], other[:n], other_w[:n]
++
++
++@nb.njit(cache=True)
++def _side_by_side(one, one_w, two, two_w, count):
++    """Two sets of links in order, given by their keys, as one. No key is in both."""
++    n = len(one) + len(two)
++    u, v, d, w = np.empty(n, np.int64), np.empty(n, np.int64), np.empty(n, np.int64), np.empty(n)
++    i = j = 0
++    for k in range(n):
++        if j == len(two) or (i < len(one) and one[i] < two[j]):
++            key, w[k] = one[i], one_w[i]
++            i += 1
++        else:
++            key, w[k] = two[j], two_w[j]
++            j += 1
++        pair = key // SPAN
++        u[k], v[k], d[k] = pair // count, pair % count, key % SPAN - SPAN // 2
++    return u, v, d, w
++
++
++def rebundle(u, v, d, w, new, shift, count):
++    """What `bundle` makes of links that were bundled before clusters were joined.
++
++    new: number of the cluster in which each one is now, rising among those that were joined to none;
++    shift: by how much its nodes moved. Only links of joined clusters have to be sorted again.
++    """
++    joined = np.bincount(new, minlength=count) > 1
++    same, same_w, key, w = _renumbered(u, v, d, w, new, shift, joined, count)
++    order = np.argsort(key, kind="stable")
++    key, w = key[order], w[order]
++    n = _add_equal(key, w)
++    return _side_by_side(same, same_w, key[:n], w[:n], count)
++
++
+ @nb.njit(cache=True)
+ def _clearest(u, v, w, count):
+     """For each cluster its clearest neighbour: margin of the best difference over the second."""
+@@ -96,7 +150,7 @@ def merge(n, a, b, d, w, ratio=0.6):
+         cluster = number[parent[cluster]]
+         count = int(number[-1]) + 1
+         rounds.append(cluster)
+-        u, v, d, w = bundle(number[parent[u]], number[parent[v]], d - (shift[v] - shift[u]), w, count)
++        u, v, d, w = rebundle(u, v, d, w, number[parent], shift, count)
+     return cluster, x, rounds
+ 
+ 
+@@ -128,16 +182,35 @@ def _vote(start, other, want, w, x, order):
+     return gained
+ 
+ 
++@nb.njit(cache=True)
++def _ends(u, v, d, w, count):
++    """The links of each cluster one after the other: where they begin, the other end, difference and weight.
++
++    Those come first in which the cluster is the second one.
++    """
++    start = np.zeros(count + 1, np.int64)
++    for i in range(len(u)):
++        start[u[i] + 1] += 1
++        start[v[i] + 1] += 1
++    for c in range(count):
++        start[c + 1] += start[c]
++    place = start[:-1].copy()
++    other, want, weight = np.empty(2 * len(u), np.int64), np.empty(2 * len(u), np.int64), np.empty(2 * len(u))
++    for here, there, sign in ((v, u, 1), (u, v, -1)):
++        for i in range(len(u)):
++            k = place[here[i]]
++            other[k], want[k], weight[k] = there[i], sign * d[i], w[i]
++            place[here[i]] += 1
++    return start, other, want, weight
++
++
+ def polish(x, a, b, d, w, cluster=None, free=None, sweeps=20):
+     """Move clusters (or single nodes), those marked in `free`, one by one while it helps."""
+     if cluster is None:
+         cluster = np.arange(len(x))
+     count = int(cluster.max()) + 1
+     u, v, r, w = bundle(cluster[a], cluster[b], d - (x[b] - x[a]), w.astype(float), count)
+-    source = np.concatenate([v, u])
+-    order = np.argsort(source, kind="stable")
+-    start = np.searchsorted(source[order], np.arange(count + 1))
+-    other, want, w = np.concatenate([u, v])[order], np.concatenate([r, -r])[order], np.tile(w, 2)[order]
++    start, other, want, w = _ends(u, v, r, w, count)
+     moved = np.zeros(count, np.int64)
+     nodes = np.arange(count) if free is None else np.flatnonzero(free)
+     nodes = np.random.default_rng(0).permutation(nodes)
+diff --git a/sheetwalk/unroll.py b/sheetwalk/unroll.py
+index 56a14c8..0ffc5ef 100644
+--- a/sheetwalk/unroll.py
++++ b/sheetwalk/unroll.py
+@@ -36,14 +36,17 @@ PULL = ((6.0, 5.0), (6.0, 3.5), (5.0, 2.5), (4.5, 1.8), (4.0, 1.2))  # reach in
+ THICKEST = 9  # voxels; a thicker run of the prediction is not one sheet
+ ON_SHEET = 2.0  # voxels between surface and sheet at which a point counts as being on it
+ PART, OVER = 48, 10  # rows worked on at once, and how far each part goes beyond on both sides
+-AT_ONCE = 4  # windings laid flat and written at once: each needs up to a few GB
++# Windings worked on at once: laying one flat and writing it needs up to a few GB, and more threads than this
++# mostly wait for one another in Python
++AT_ONCE = 4
+ BEYOND = 200  # voxels along z beyond a part from which rays are read to tell how sure it is
+ EVERY = 3  # of the points in both directions one is written
+ NEAR, FEWEST = 5.0, 0.1  # width in points and share of the points on a sheet around a point, for it to be written
+ FOLDER = "windings"
+ 
+ 
+-@nb.njit(nogil=True)
++# numba does not see edits to what is inlined from kernels.py, here and in contour.py: clear its cache after them
++@nb.njit(nogil=True, cache=True)
+ def nearest_sheet(mask, points, normals, reach):
+     """Signed way along the normal to the middle of the nearest predicted sheet, NaN where none is in reach."""
+     rows, columns = points.shape[:2]
+@@ -143,7 +146,7 @@ def unroll(scroll, folder, z_range=None, windings=None, every=EVERY, log=print):
+     file, numbers = lambda part: work / f"{part[0]:05d}.npz", range(windings[0], windings[1] + 1)
+     window = Window(scroll, int(2 * (PART + 2 * OVER + 8) * SPACING), known["box"], only="surface")
+     reach = lambda part: (int((part[0] - OVER - 4) * SPACING), int((part[1] + OVER + 4) * SPACING))
+-    with ThreadPoolExecutor(os.cpu_count()) as pool:
++    with ThreadPoolExecutor(min(os.cpu_count(), AT_ONCE)) as pool:
+         for part, (mask, _) in walk(window, [p for p in parts if not file(p).exists()], reach):
+             rows = np.arange(max(part[0] - OVER, 0), min(part[1] + OVER, end))
+             own = slice(part[0] - rows[0], part[1] - rows[0])
+diff --git a/sheetwalk/volumes.py b/sheetwalk/volumes.py
+index e4b1053..96c032b 100644
+--- a/sheetwalk/volumes.py
++++ b/sheetwalk/volumes.py
+@@ -1,9 +1,11 @@
+ """Read the published volumes of a scroll, and keep a sliding z window of them in memory."""
+ 
++import ctypes
+ import json
+ import mmap
+ import os
+ import threading
++import weakref
+ from concurrent.futures import ThreadPoolExecutor
+ from functools import partial
+ from pathlib import Path
+@@ -182,9 +184,35 @@ class Scroll:
+         return cls(name, **{k: v and f"{BUCKET}/{v}" for k, v in paths.items()}, **entry)
+ 
+ 
++if os.name == "nt":
++    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
++    _kernel.VirtualAlloc.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong)
++    _kernel.VirtualAlloc.restype = ctypes.c_void_p
++    _kernel.VirtualFree.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong)
++COMMIT, RESERVE, RELEASE, READ_WRITE = 0x1000, 0x2000, 0x8000, 0x04  # what Windows calls them
++
++
++def _windows_memory(address, size, how):
++    found = _kernel.VirtualAlloc(address, size, how, READ_WRITE)
++    if not found:
++        raise MemoryError(f"Windows has no {size / 1e9:.1f} GB left: {ctypes.WinError(ctypes.get_last_error())}")
++    return found
++
++
++def _use(array, first, last):
++    """Before rows of an `_untouched` array are written: Windows wants to be told, others see it by themselves."""
++    if os.name == "nt" and first < last:
++        _windows_memory(array.ctypes.data + first * array.strides[0], (last - first) * array.strides[0], COMMIT)
++
++
+ def _untouched(shape):
+-    """A uint8 array that takes memory only where it is written, however large it is."""
++    """A uint8 array that takes memory only where it is written, however large it is. See `_use`."""
+     size = int(np.prod(shape, dtype=np.int64))
++    if os.name == "nt" and size:
++        address = _windows_memory(None, size, RESERVE)
++        room = (ctypes.c_uint8 * size).from_address(address)
++        weakref.finalize(room, _kernel.VirtualFree, address, 0, RELEASE).atexit = False
++        return np.frombuffer(room, np.uint8).reshape(shape)
+     if not hasattr(mmap, "MAP_NORESERVE") or not size:
+         return np.empty(shape, np.uint8)
+     flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | mmap.MAP_NORESERVE
+@@ -219,6 +247,8 @@ class Ring:
+             out = [self.free.pop() for _ in range(min(count, len(self.free)))]
+             more = count - len(out)
+             out += range(self.next, self.next + more)
++            for data in self.data:
++                _use(data, self.next, self.next + more)
+             self.next += more
+         return out
+ 
+diff --git a/tests/test_parts.py b/tests/test_parts.py
+index 7562330..e40b272 100644
+--- a/tests/test_parts.py
++++ b/tests/test_parts.py
+@@ -1,6 +1,7 @@
+ """The parts whose right answer is known: cuts, solver, axis, orientation, store."""
+ 
+ import json
++import os
+ 
+ import numpy as np
+ import pytest
+@@ -9,7 +10,7 @@ from scipy.sparse import coo_array
+ from scipy.sparse.csgraph import maximum_flow
+ from scipy.spatial import cKDTree
+ 
+-from sheetwalk import mincut, numbering, orient, solver, store, umbilicus, volumes
++from sheetwalk import links, mincut, numbering, orient, solver, store, umbilicus, volumes
+ 
+ 
+ @pytest.mark.parametrize("seed", range(80))
+@@ -56,6 +57,53 @@ def test_moving_regions_ends_at_the_least_sum_there_is(seed):
+     assert (w * np.abs(y[v] - y[u] - d)).sum() == pytest.approx(least)
+ 
+ 
++@pytest.mark.parametrize("seed", range(60))
++def test_links_stay_bundled_when_clusters_are_joined(seed):
++    rng = np.random.default_rng(seed)
++    n = int(rng.integers(2, 60))
++    u, v = rng.integers(0, n, (2, int(rng.integers(0, 600))))
++    u, v, d, w = solver.bundle(u, v, rng.integers(-2, 3, len(u)), rng.exponential(1.0, len(u)), n)
++    # some clusters join another one, which may come before or after them
++    root = rng.random(n) < rng.random()
++    root[rng.integers(n)] = True
++    parent = np.where(root, np.arange(n), rng.choice(np.flatnonzero(root), n))
++    new, shift = (np.cumsum(root) - 1)[parent], np.where(root, 0, rng.integers(-2, 3, n))
++    args = new[u], new[v], d - (shift[v] - shift[u]), w, int(root.sum())
++    for one, other in zip(solver.bundle(*args), solver.rebundle(u, v, d, w, new, shift, args[-1])):
++        assert one.dtype == other.dtype and one.tobytes() == other.tobytes()
++    # and the links of every cluster in the order of a stable sort
++    order = np.argsort(np.concatenate([v, u]), kind="stable")
++    start, *ends = solver._ends(u, v, d, w, n)
++    assert (start == np.searchsorted(np.sort(np.concatenate([v, u])), np.arange(n + 1))).all()
++    for one, other in zip((np.r_[u, v], np.r_[d, -d], np.tile(w, 2)), ends):
++        assert one[order].tobytes() == other.tobytes()
++
++
++@pytest.mark.parametrize("asked", (None, "3"))
++def test_processes_that_count_take_one_thread_for_matrices(monkeypatch, asked):
++    key = "OPENBLAS_NUM_THREADS"
++    monkeypatch.setenv(key, asked) if asked else monkeypatch.delenv(key, raising=False)
++    with numbering._workers() as pool:
++        assert pool.submit(os.getenv, key).result() == (asked or "1")
++    assert os.environ.get(key) == asked
++
++
++def test_only_pairs_with_an_earlier_ray_are_looked_for():
++    rng = np.random.default_rng(3)
++    length = rng.integers(1, 6, 400)
++    offsets, ray = np.append(0, np.cumsum(length)), np.repeat(np.arange(400), length)
++    points = rng.uniform(0, 300, (len(ray), 3))
++    tree, first_new, right = cKDTree(points), 150, set()
++    for b in range(first_new, 400):
++        ends = offsets[b], offsets[b + 1] - 1
++        for at in (ends[0], sum(ends) // 2, ends[1]):
++            near = tree.query(points[at], k=30)[1]
++            near = near[np.linalg.norm(points[near] - points[at], axis=1) < 40]
++            right |= {(int(a), b) for a in ray[near] if a < first_new}
++    found = links._candidates(points, ray, offsets, first_new, 40, 30)
++    assert len(right) > 300 and list(zip(*(k.tolist() for k in found))) == sorted(right)
++
++
+ def test_numbers_are_found_although_a_tenth_of_the_links_is_wrong():
+     rng = np.random.default_rng(1)
+     points = rng.uniform(0, 1000, (5000, 3))
+@@ -146,3 +194,16 @@ def test_a_store_is_read_over_the_network_too(tmp_path, monkeypatch):
+     monkeypatch.setattr(store, "read_file", lambda url: volumes.read_file(url.replace("https://bucket", str(tmp_path))))
+     back = store.read("https://bucket/")
+     assert all((back[k] == rays[k]).all() for k in ("origin", "step", "offsets", "t", "level", "winding"))
++
++
++def test_a_ring_takes_memory_only_for_the_rows_in_use():
++    # 4 TB could never be had at once
++    ring = volumes.Ring(64, (1000, 1000), [(256, 256)])
++    rows = ring.rows(3)
++    ring.data[0][rows] = 7
++    ring.index[0, 0, :3] = rows
++    ring.held.add(0)
++    ring.drop_below(1)
++    again = ring.rows(5)
++    ring.data[0][again[3:]] = 9
++    assert set(rows) <= set(again) and (ring.data[0][rows] == 7).all() and (ring.data[0][again[3:]] == 9).all()

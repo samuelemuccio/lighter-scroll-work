@@ -1,0 +1,100 @@
+From 48fe04d4da9d7fef9b6d7be76d3872cc4f07abb5 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 13:33:09 +0100
+Subject: [PATCH 3/6] Use less memory: no copy for the reverse reading,
+ --batch-size also for the layer order
+
+The reverse reading looks at the same layers in the other order, it copied the whole page before. The automatic layer order sent up to nine tiles at once, whatever --batch-size said.
+---
+ src/reader_v5/cli.py   |  2 +-
+ src/reader_v5/infer.py | 13 ++++++++-----
+ tests/test_reader.py   | 27 +++++++++++++++++++++++++++
+ 3 files changed, 36 insertions(+), 6 deletions(-)
+
+diff --git a/src/reader_v5/cli.py b/src/reader_v5/cli.py
+index 14218e8..5e93282 100644
+--- a/src/reader_v5/cli.py
++++ b/src/reader_v5/cli.py
+@@ -148,7 +148,7 @@ def read(args, stacks: dict[float, np.ndarray], ok: np.ndarray | None) -> dict[b
+     shape = next(iter(stacks.values())).shape
+     scaled = {v: rescale(s, args.voxel_um, args.scale) for v, s in stacks.items()}
+     if args.direction == "auto":
+-        rev, f, r = find_direction(model, next(iter(scaled.values())), device=args.device)
++        rev, f, r = find_direction(model, next(iter(scaled.values())), batch_size=args.batch_size, device=args.device)
+         if abs(f - r) >= SURE:
+             print(f"layer order: {'reverse' if rev else 'forward'} (forward {f:.2f}, reverse {r:.2f})")
+             todo = [rev]
+diff --git a/src/reader_v5/infer.py b/src/reader_v5/infer.py
+index eb979e4..63e9881 100644
+--- a/src/reader_v5/infer.py
++++ b/src/reader_v5/infer.py
+@@ -138,7 +138,7 @@ def read_slab(model: ReaderV5, stack: np.ndarray, *, reverse: bool = False, pass
+     views = {1: [(0, False)], 4: [(0, False), (1, False), (0, True), (1, True)], 8: [(k, m) for m in (False, True) for k in range(4)]}[passes]
+     inks, offs = [], []
+     for k, mirror in views:
+-        v = np.ascontiguousarray(np.rot90(s[:, :, ::-1] if mirror else s, k, axes=(1, 2)))
++        v = np.ascontiguousarray(np.rot90(s[:, :, ::-1] if mirror else s, k, axes=(1, 2))) if k or mirror else s      # reversed layers need no copy, 21 bytes a pixel
+         for out, m in zip((inks, offs), _read_once(model, v, overlap, batch_size, device)):
+             m = np.rot90(m, -k)
+             out.append(np.ascontiguousarray(m[:, ::-1] if mirror else m))
+@@ -149,7 +149,7 @@ def read_slab(model: ReaderV5, stack: np.ndarray, *, reverse: bool = False, pass
+ 
+ 
+ @torch.inference_mode()
+-def find_direction(model: ReaderV5, stack: np.ndarray, *, samples: int = 12, device: str = "cuda") -> tuple[bool, float, float]:
++def find_direction(model: ReaderV5, stack: np.ndarray, *, samples: int = 12, batch_size: int = 6, device: str = "cuda") -> tuple[bool, float, float]:
+     """Which way round to read the layers. Returns (reverse, score forward, score reverse) from a few tiles across the page."""
+     s = centre_layers(stack)
+     pad = ((0, 0), (0, max(0, TILE - s.shape[1])), (0, max(0, TILE - s.shape[2])))
+@@ -161,7 +161,10 @@ def find_direction(model: ReaderV5, stack: np.ndarray, *, samples: int = 12, dev
+         return False, 0.5, 0.5
+     score = []
+     for flip in (1, -1):
+-        x = _unpack(_pack([t[::flip] for t in tiles], device), device)
+-        with _amp(device):
+-            score.append(float(torch.sigmoid(model.side(x)).mean()))
++        side = []
++        for i in range(0, len(tiles), batch_size):
++            x = _unpack(_pack([t[::flip] for t in tiles[i : i + batch_size]], device), device)
++            with _amp(device):
++                side.append(torch.sigmoid(model.side(x)))
++        score.append(float(torch.cat(side).mean()))
+     return score[1] > score[0], score[0], score[1]
+diff --git a/tests/test_reader.py b/tests/test_reader.py
+index d401cd8..6632a40 100644
+--- a/tests/test_reader.py
++++ b/tests/test_reader.py
+@@ -222,3 +222,30 @@ def test_a_dropped_connection_is_tried_again(monkeypatch):
+ 
+     with pytest.raises(ConnectionError):
+         cli.load_box(Dead(), (0, 0, 0), (5, 5, 5))
++
++
++def test_the_reverse_reading_takes_no_copy_of_the_page(monkeypatch):
++    from reader_v5 import infer
++    stack = np.random.default_rng(3).integers(0, 255, (LAYERS, 40, 50), np.uint8)
++    seen = []
++    monkeypatch.setattr(infer, "_read_once", lambda model, page, *a: seen.append(page) or (page[0].astype(np.float32),) * 2)
++    for reverse in (False, True):
++        infer.read_slab(None, stack, reverse=reverse)
++        assert np.shares_memory(seen[-1], stack) and np.array_equal(seen[-1], stack[::-1] if reverse else stack)
++
++
++@pytest.mark.parametrize("size", [1, 2, 4, 9])
++def test_the_layer_order_is_found_in_batches_of_the_chosen_size(monkeypatch, size):
++    from reader_v5 import infer
++    monkeypatch.setattr(infer, "TILE", 32)
++    seen = []
++
++    class Model:
++        def side(self, x):
++            seen.append(len(x))
++            return x[:, 0, 0].mean((1, 2))
++
++    stack = np.random.default_rng(8).integers(1, 255, (LAYERS, 96, 96), np.uint8)
++    got = infer.find_direction(Model(), stack, batch_size=size, device="cpu")
++    assert max(seen) <= size and sum(seen) == 18
++    assert got == pytest.approx(infer.find_direction(Model(), stack, batch_size=100, device="cpu"))
+-- 
+2.55.0.windows.1
+

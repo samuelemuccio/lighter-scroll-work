@@ -1,0 +1,34 @@
+From 01f69d25b3bb4f4f24ac7b65e37826dc54b26e09 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:51:07 +0100
+Subject: [PATCH 6/8] stos infer: document that zero means not computed or no
+ CT
+
+---
+ vesuvius/src/vesuvius/ink_detection/stos/README.md | 2 +-
+ vesuvius/src/vesuvius/ink_detection/stos/infer.py  | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/ink_detection/stos/README.md b/vesuvius/src/vesuvius/ink_detection/stos/README.md
+index 4268c0c2..928437a1 100644
+--- a/vesuvius/src/vesuvius/ink_detection/stos/README.md
++++ b/vesuvius/src/vesuvius/ink_detection/stos/README.md
+@@ -124,4 +124,4 @@ uv run --extra models python -m vesuvius.ink_detection.stos.infer \
+ 	--out /path/to/ink.zarr
+ ```
+ 
+-Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. The CT must declare OME transforms, as the open data does, and the overlay sampling should be trilinear. With `--resolution` above 0, `--scale` and `--surface-margin` are in voxels of that level. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` is no CT. Voxel `j` lies on CT voxel `4j`, the model's own lattice.
++Opened as an overlay volume in VC3D, the ink follows the surface while it is edited, as long as it stays within the margin. The CT must declare OME transforms, as the open data does, and the overlay sampling should be trilinear. With `--resolution` above 0, `--scale` and `--surface-margin` are in voxels of that level. Voxels hold logits, not probabilities: `128` is probability 0.5, `12.7` levels are one logit, `0` means that nothing was computed there or that the CT is missing, not that there is no ink. Voxel `j` lies on CT voxel `4j`, the model's own lattice.
+diff --git a/vesuvius/src/vesuvius/ink_detection/stos/infer.py b/vesuvius/src/vesuvius/ink_detection/stos/infer.py
+index 07084fb6..2a897b89 100644
+--- a/vesuvius/src/vesuvius/ink_detection/stos/infer.py
++++ b/vesuvius/src/vesuvius/ink_detection/stos/infer.py
+@@ -303,7 +303,7 @@ def infer_near_surface(
+ 
+ 
+ def logits_to_u8(logits: np.ndarray) -> np.ndarray:
+-    """Grey 128 is probability 0.5 and 12.7 levels are one logit, clipped to 1..255; 0 means no CT.
++    """Grey 128 is probability 0.5 and 12.7 levels are one logit, clipped to 1..255; 0 means no CT, or not computed.
+ 
+     Logits and not probabilities, because a viewer interpolates between nodes and the sigmoid is steep there.
+     """

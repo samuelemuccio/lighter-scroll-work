@@ -1,0 +1,65 @@
+From cf4774d2935c8e0a381862bc0c60605ab021737f Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:10:42 +0100
+Subject: [PATCH 03/21] voxelize_objs: bound pyramid memory with large chunks
+
+---
+ .../vesuvius/label_processing/voxelize_objs.py   | 13 ++++++++++---
+ vesuvius/tests/test_voxelize_tifxyz.py           | 16 ++++++++++++++++
+ 2 files changed, 26 insertions(+), 3 deletions(-)
+
+diff --git a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+index 592e0229..b28bbc3d 100644
+--- a/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
++++ b/vesuvius/src/vesuvius/label_processing/voxelize_objs.py
+@@ -21,6 +21,7 @@ from vc_reader import tifxyz
+ default_workers = max(1, multiprocessing.cpu_count() // 2)
+ 
+ PYRAMID_LEVELS = 6
++PYRAMID_MEMORY_BYTES = 2**30
+ 
+ # Shared immutable voxel data and output handles for slice worker threads.
+ _SLICE_STATE = {}
+@@ -1010,9 +1011,15 @@ def main():
+             )
+ 
+         # Stride-2 decimation like the channel volumes above; all-zero chunks are not stored.
+-        for level in range(1, num_levels):
+-            print(f"Downsampling labels level {level}", flush=True)
+-            write_pyramid_level(out_path, level, reduction="nearest", threads=N_PROCESSES)
++        # The native writer is far faster but holds about ten output chunks per thread.
++        chunk_bytes = int(np.prod(label_datasets[0].chunks)) * label_datasets[0].dtype.itemsize
++        threads = min(N_PROCESSES, PYRAMID_MEMORY_BYTES // (10 * chunk_bytes))
++        if threads:
++            for level in range(1, num_levels):
++                print(f"Downsampling labels level {level}", flush=True)
++                write_pyramid_level(out_path, level, reduction="nearest", threads=threads)
++        else:  # chunks too large for that
++            populate_downsampled_levels(label_datasets, out_path, axes=(0, 1, 2), desc="Labels")
+ 
+         print("Completed OME-Zarr export.")
+     else:
+diff --git a/vesuvius/tests/test_voxelize_tifxyz.py b/vesuvius/tests/test_voxelize_tifxyz.py
+index a13cc266..a5bdcf0d 100644
+--- a/vesuvius/tests/test_voxelize_tifxyz.py
++++ b/vesuvius/tests/test_voxelize_tifxyz.py
+@@ -169,3 +169,19 @@ def test_pyramid_stores_only_occupied_chunks(tmp_path, monkeypatch, z, workers,
+         stale[:] = 7
+     voxelizer.main()
+     assert_pyramid(output, expected)
++
++
++def test_chunks_too_large_for_the_native_writer_still_downsample(tmp_path, monkeypatch):
++    row, col = np.mgrid[:5, :5].astype(np.float32)
++    xyz = np.stack((col + 2, row + 2, np.full_like(row, 3)), axis=-1)
++    tifxyz.write(tmp_path / 'surfaces' / 'a', tifxyz.Surface(xyz, scale=(1, 1)), tile=16)
++    output = tmp_path / 'labels'
++    monkeypatch.setattr(voxelizer, 'PYRAMID_MEMORY_BYTES', 0)
++    monkeypatch.setattr(voxelizer, 'write_pyramid_level', None)
++    monkeypatch.setattr(sys, 'argv', [
++        'voxelize_objs', str(tmp_path / 'surfaces'), '--spatial-shape', '41', '33', '21',
++        '--output_path', str(output), '--num_workers', '1'])
++    voxelizer.main()
++    expected = np.zeros((41, 33, 21), np.uint16)
++    expected[3, 2:7, 2:7] = 1
++    assert_pyramid(output, expected)

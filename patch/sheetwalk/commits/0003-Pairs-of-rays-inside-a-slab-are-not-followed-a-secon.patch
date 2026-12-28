@@ -1,0 +1,110 @@
+From 613397eaa483dfc2afee6ec7861c0e877f713459 Mon Sep 17 00:00:00 2001
+From: samuelemuccio <samuelemuccio@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:43:32 +0100
+Subject: [PATCH 3/7] Pairs of rays inside a slab are not followed a second
+ time
+
+---
+ sheetwalk/generate.py |  8 +++-----
+ sheetwalk/links.py    | 13 ++++++++-----
+ tests/test_parts.py   | 18 +++++++++++++++++-
+ 3 files changed, 28 insertions(+), 11 deletions(-)
+
+diff --git a/sheetwalk/generate.py b/sheetwalk/generate.py
+index 754d3bd..eb6da0b 100644
+--- a/sheetwalk/generate.py
++++ b/sheetwalk/generate.py
+@@ -112,11 +112,9 @@ def link_slab(view, rays, others, settings):
+         both = links.join([close, rays])
+         i, j, votes = links.sheet_links(view, both, settings, first_new=len(close["origin"]))
+         # one end in the earlier shard, the other one here
+-        a, b = np.minimum(i, j), np.maximum(i, j)
+-        across = (a < len(crossing)) & (b >= len(crossing))
+-        out[f"i{number}"] = crossing[a[across]]
+-        out[f"j{number}"] = b[across] - len(crossing)
+-        out[f"votes{number}"] = votes[across]
++        out[f"i{number}"] = crossing[i]
++        out[f"j{number}"] = j - len(crossing)
++        out[f"votes{number}"] = votes
+     return out
+ 
+ 
+diff --git a/sheetwalk/links.py b/sheetwalk/links.py
+index 336c80a..f1b2cfb 100644
+--- a/sheetwalk/links.py
++++ b/sheetwalk/links.py
+@@ -34,14 +34,17 @@ def select(rays, keep):
+ 
+ 
+ def _candidates(points, ray, offsets, first_new, reach, nearest):
+-    """Pairs of rays with crossings close to each other, at least one of them from first_new on."""
++    """Pairs of rays with crossings close to each other: one before first_new, the other from there on.
++    If first_new is None, all pairs."""
+     tree = cKDTree(points)
+     pairs = []
+-    new = np.arange(first_new, len(offsets) - 1)
++    new = np.arange(first_new or 0, len(offsets) - 1)
+     ends = offsets[new], offsets[new + 1] - 1
+     for at in (ends[0], (ends[0] + ends[1]) // 2, ends[1]):
+         distance, near = tree.query(points[at], k=nearest, distance_upper_bound=reach, workers=-1)
+         found = np.isfinite(distance)
++        if first_new is not None:
++            found[found] = ray[near[found]] < first_new
+         a, b = np.repeat(new, found.sum(1)), ray[near[found]]
+         pairs.append(np.minimum(a, b) * len(offsets) + np.maximum(a, b))
+     pairs = np.unique(np.concatenate(pairs))
+@@ -75,12 +78,12 @@ def _agreeing(match, start, a, offsets, level, points, reach):
+     return i_out[:n], j_out[:n], votes[:n]
+ 
+ 
+-def sheet_links(view, rays, settings, first_new=0):
++def sheet_links(view, rays, settings, first_new=None):
+     """Pairs i, j of crossings on one sheet, and how many sheets the two rays agree on.
+ 
+-    Rays before `first_new` are only linked to later ones, not among themselves.
++    With `first_new` only those between a ray before it and one from there on.
+     """
+-    if len(rays["origin"]) <= max(first_new, 1):
++    if len(rays["origin"]) <= max(first_new or 0, 1) or first_new == 0:
+         return np.empty(0, np.int64), np.empty(0, np.int64), np.empty(0, np.uint8)
+     s, offsets = settings, rays["offsets"]
+     points, ray = positions(rays)
+diff --git a/tests/test_parts.py b/tests/test_parts.py
+index 94d717b..dd76b17 100644
+--- a/tests/test_parts.py
++++ b/tests/test_parts.py
+@@ -9,7 +9,7 @@ from scipy.sparse import coo_array
+ from scipy.sparse.csgraph import maximum_flow
+ from scipy.spatial import cKDTree
+ 
+-from sheetwalk import mincut, numbering, orient, solver, store, umbilicus, volumes
++from sheetwalk import links, mincut, numbering, orient, solver, store, umbilicus, volumes
+ 
+ 
+ @pytest.mark.parametrize("seed", range(80))
+@@ -78,6 +78,22 @@ def test_links_stay_bundled_when_clusters_are_joined(seed):
+         assert one[order].tobytes() == other.tobytes()
+ 
+ 
++def test_only_pairs_with_an_earlier_ray_are_looked_for():
++    rng = np.random.default_rng(3)
++    length = rng.integers(1, 6, 400)
++    offsets, ray = np.append(0, np.cumsum(length)), np.repeat(np.arange(400), length)
++    points = rng.uniform(0, 300, (len(ray), 3))
++    tree, first_new, right = cKDTree(points), 150, set()
++    for b in range(first_new, 400):
++        ends = offsets[b], offsets[b + 1] - 1
++        for at in (ends[0], sum(ends) // 2, ends[1]):
++            near = tree.query(points[at], k=30)[1]
++            near = near[np.linalg.norm(points[near] - points[at], axis=1) < 40]
++            right |= {(int(a), b) for a in ray[near] if a < first_new}
++    found = links._candidates(points, ray, offsets, first_new, 40, 30)
++    assert len(right) > 300 and list(zip(*(k.tolist() for k in found))) == sorted(right)
++
++
+ def test_numbers_are_found_although_a_tenth_of_the_links_is_wrong():
+     rng = np.random.default_rng(1)
+     points = rng.uniform(0, 1000, (5000, 3))
+-- 
+2.55.0.windows.1
+
