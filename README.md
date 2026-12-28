@@ -6,25 +6,25 @@ The 67 turns of PHerc. 0332 published with [sheetwalk](https://github.com/musico
 
 **Other slow steps are lighter too.** Seven Reader V5 settings on one sheet take **66.5 s instead of 222 s**, within 2 grey levels of 255. In VC3D you can move a surface over ink that is already computed, and stop a growth while keeping what has grown.
 
-This is groundwork. Surfaces, labels and ink readings are steps that the research repeats, so making them light lets more people take part, also without a lab or a rented machine. It covers Villa, VC3D, Reader V5 and sheetwalk. Nothing is merged yet and nobody outside has used it. The same story is also [a page with moving pictures](https://samuelemuccio.github.io/lighter-scroll-work/), in English and Italian.
+This is groundwork. Surfaces, labels and ink readings are steps that the research repeats, so making them light lets more people take part, also without a lab or a rented machine. It covers Villa, VC3D, Reader V5 and sheetwalk. Nothing is merged yet and no person outside has used it. Villa's automated reviewer repeated the comparison of the [notebook](https://colab.research.google.com/github/samuelemuccio/lighter-scroll-work/blob/main/labels.ipynb) on its own, 29.9 s against 75.5 s with 0 of 14,965,372 labelled voxels different. It corrected three of the proposals and recommended merging them, [labels](https://github.com/ScrollPrize/villa/pull/3183#issuecomment-8144694050), [ink near a surface](https://github.com/ScrollPrize/villa/pull/3185#issuecomment-8144704882) and [Stop](https://github.com/ScrollPrize/villa/pull/3184#issuecomment-8144995410). The same story is also [a page with moving pictures](https://samuelemuccio.github.io/lighter-scroll-work/), in English and Italian.
 
 ![Training labels of published surfaces, 39 min 37 s before and 39 s now for PHerc. 0841 w00](images/1-times.png)
 
 | What you do | Before | Now | Result |
 | --- | --- | --- | --- |
 | **Surface labels** | | | |
-| [Labels of one surface](https://github.com/ScrollPrize/villa/pull/3183), PHerc. 0841 `w00` | 39 min 37 s | **39 s** | identical |
-| [Labels of 82 surfaces](https://github.com/ScrollPrize/villa/pull/3183), Paris 4 | nothing after 8 hours | **13 min 25 s** | 63 identical, 19 checked in windows |
-| [Labels of 108 turns](https://github.com/ScrollPrize/villa/pull/3183), PHerc. 0139, Linux | 951.6 and 918.7 s | **223.2 and 223.4 s** | identical |
-| [Labels of 67 turns from sheetwalk](https://github.com/ScrollPrize/villa/pull/3183), PHerc. 0332 | 159.2 and 146.3 s | **30.0 and 29.4 s** | identical |
+| [Labels of one surface](https://github.com/samuelemuccio/villa/compare/54e1f07a...zarr-labels-skip-samples), PHerc. 0841 `w00` | 39 min 37 s | **39 s** | identical |
+| [Labels of 82 surfaces](https://github.com/samuelemuccio/villa/compare/54e1f07a...zarr-labels-skip-samples), Paris 4 | nothing after 8 hours | **13 min 25 s** | 63 identical, 19 checked in windows |
+| [Labels of 108 turns](https://github.com/samuelemuccio/villa/compare/54e1f07a...zarr-labels-skip-samples), PHerc. 0139, Linux | 951.6 and 918.7 s | **223.2 and 223.4 s** | identical |
+| [Labels of 67 turns from sheetwalk](https://github.com/samuelemuccio/villa/compare/54e1f07a...zarr-labels-skip-samples), PHerc. 0332 | 159.2 and 146.3 s | **30.0 and 29.4 s** | identical |
 | **Reading the ink** | | | |
-| [Seven Reader V5 settings](https://github.com/samuelemuccio/reader-v5/pull/3) on one sheet | 222 s | **66.5 s** | within 2 grey levels of 255 |
-| [Flat ink on Windows](https://github.com/ScrollPrize/villa/pull/3186), PHerc. 0139 `w043` | 90.6 and 81.2 s | **22.5 and 19.2 s** | same file |
+| [Seven Reader V5 settings](https://github.com/samuelemuccio/reader-v5/compare/pr-sampler...pr-batch) on one sheet | 222 s | **66.5 s** | within 2 grey levels of 255 |
+| [Flat ink on Windows](https://github.com/samuelemuccio/villa/compare/54e1f07a...faster-flat-ink), PHerc. 0139 `w043` | 90.6 and 81.2 s | **22.5 and 19.2 s** | same file |
 | **Working on a surface in VC3D** | | | |
-| [See the ink after moving a surface](https://github.com/ScrollPrize/villa/pull/3185) | run the model again, not timed on this area | **no new run** | close, within about 32 voxels |
-| [Stop a growth](https://github.com/ScrollPrize/villa/pull/3184) in VC3D | wait for the remaining steps, not timed | **0.16 to 0.60 s** | the grown part is kept |
+| [See the ink after moving a surface](https://github.com/samuelemuccio/villa/compare/54e1f07a...ink-near-surface) | run the model again, not timed on this area | **no new run** | close, within about 32 voxels |
+| [Stop a growth](https://github.com/samuelemuccio/villa/compare/54e1f07a...vc3d-stop-growth) in VC3D | wait for the remaining steps, not timed | **0.16 to 0.60 s** | the grown part is kept |
 | **Unrolling** | | | |
-| [Unrolling with sheetwalk](https://github.com/musicowololo-source/sheetwalk/pull/2), PHerc. 0332, 3 slabs | 97.5 s | **80.6 s** | same surfaces and arrays |
+| [Unrolling with sheetwalk](https://github.com/samuelemuccio/sheetwalk/compare/4cabdea...same-output-less-time), PHerc. 0332, 3 slabs | 97.5 s | **80.6 s** | same surfaces and arrays |
 
 With Villa's existing `--loader-threads 4`, the flat ink command takes 67 s on the same surface. In a separate check of six larger Reader V5 maps, one missed the limit of 2 levels, with 15 of 46.6 million pixels off by 3. Stop was timed on Linux, on one surface, up to 22.6 minutes into a growth. The sheetwalk times are means of two runs on Linux, and Windows was not timed.
 
@@ -40,7 +40,7 @@ The times are single steps measured separately. Nobody has timed a whole correct
 
 ![One slice of the labels of the 67 turns of PHerc. 0332, a colour change for each turn](images/16-community-turns.png)
 
-**5.1 times faster, with identical labels.** The 67 turns of PHerc. 0332 published with [sheetwalk](https://github.com/musicowololo-source/sheetwalk) took 30 and 29 s instead of 159 and 146 s. The very first run, which also compiles the code, took 39 and 36 s, or 4.1 times faster. All four outputs have 0 of 35,360,815 voxels different at the finest level and none at the other five. sheetwalk finds the turns by itself, so whoever uses it can turn its output into training labels too. An earlier series with bcb5ca3f gave 5.6 times. They were labelled at 1/8 of the scan size, on my home PC with other work running.
+**5.1 times faster, with identical labels.** The 67 turns of PHerc. 0332 published with [sheetwalk](https://github.com/musicowololo-source/sheetwalk) took 30 and 29 s instead of 159 and 146 s. The very first run, which also compiles the code, took 39 and 36 s, or 4.1 times faster. The notebook can repeat it on a standard Colab machine, where one run gave 171 s against 798 s, and 181 s the first time. All four outputs at home have 0 of 35,360,815 voxels different at the finest level and none at the other five. sheetwalk finds the turns by itself, so whoever uses it can turn its output into training labels too. An earlier series with bcb5ca3f gave 5.6 times. They were labelled at 1/8 of the scan size, on my home PC with other work running.
 
 ## The same labels, voxel by voxel
 
@@ -81,7 +81,7 @@ The last two rows have no winner. The original rounds its numbers too, so being 
 
 ![One reading in three modes on three scrolls](images/6-three-modes.png)
 
-The `--light` mode is for a first look, as single pixels can differ by up to 96. The other Reader V5 proposals are [accelerated reading](https://github.com/DomRusso2/reader-v5/pull/3), [`--light`](https://github.com/samuelemuccio/reader-v5/pull/1) and the [sampler](https://github.com/samuelemuccio/reader-v5/pull/2). These two and `batch` build on the first, so they are open in my copy of Reader V5, where each one shows only its own changes.
+The `--light` mode is for a first look, as single pixels can differ by up to 96. The other Reader V5 proposals are [accelerated reading](https://github.com/samuelemuccio/reader-v5/compare/6b9b3d2...pr-accelerated), [`--light`](https://github.com/samuelemuccio/reader-v5/compare/pr-accelerated...pr-light) and the [sampler](https://github.com/samuelemuccio/reader-v5/compare/pr-light...pr-sampler). These two and `batch` build on the first, so they are open in my copy of Reader V5, where each one shows only its own changes.
 
 One `batch` command also read [38 public surfaces of PHerc. 0139](#details) in both layer orders. It got past 52 dropped connections by itself. After a forced stop we started the same command again, and it went on from where it was.
 
@@ -106,7 +106,7 @@ One command stores the 3D ink around a surface. In VC3D you then move the surfac
 
 ## Faster unrolling with sheetwalk
 
-[sheetwalk](https://github.com/musicowololo-source/sheetwalk) by musicowololo finds the turns of a scroll by itself. On a piece of PHerc. 0332 with 61 windings, its `make` and `unroll` commands together take **80.6 s instead of 97.5 s, 17% less**, with 16% less processor time and about the same memory. All the surfaces and arrays are the same, and there is no new option to learn ([proposal](https://github.com/musicowololo-source/sheetwalk/pull/2)).
+[sheetwalk](https://github.com/musicowololo-source/sheetwalk) by musicowololo finds the turns of a scroll by itself. On a piece of PHerc. 0332 with 61 windings, its `make` and `unroll` commands together take **80.6 s instead of 97.5 s, 17% less**, with 16% less processor time and about the same memory. All the surfaces and arrays are the same, and there is no new option to learn ([proposal](https://github.com/samuelemuccio/sheetwalk/compare/4cabdea...same-output-less-time)).
 
 The gain is small next to the others. Before starting we looked for one or two functions that took 40% of the processor time. The two largest took 31%, so we did not expect much more. About 5 s come from not compiling again at every start, so a longer run gains a smaller share there. The very first run gains almost nothing, 129.8 s against 133.6 s, one run each. These are two runs on each side, on one region of one scroll, 576 slices high, on a Linux machine with 8 threads.
 
@@ -248,11 +248,11 @@ GPU memory is what PyTorch reserves. The times come from different days, so they
 
 ## Problems fixed on the way
 
-- **An agent driving VC3D was told that a failed growth had succeeded.** Now it is told that it failed ([stop](https://github.com/ScrollPrize/villa/pull/3184)).
-- **`voxelize_objs` did not start with only the `label-transfer` extra**, because tqdm was missing from it ([labels](https://github.com/ScrollPrize/villa/pull/3183)).
-- **`voxelize_objs` said nothing when a surface was outside the volume.** Now it warns, and the help explains how to scale the surfaces ([labels](https://github.com/ScrollPrize/villa/pull/3183)).
-- **Reader V5 could write over the mesh, checkpoint or scan it was reading.** Now it refuses before loading the model, and an interrupted `--refine-tifxyz` no longer passes for a good mesh ([batch](https://github.com/samuelemuccio/reader-v5/pull/3)).
-- **On Windows, Reader V5 could not write names with accents.** Now it can ([batch](https://github.com/samuelemuccio/reader-v5/pull/3)).
+- **An agent driving VC3D was told that a failed growth had succeeded.** Now it is told that it failed ([stop](https://github.com/samuelemuccio/villa/compare/54e1f07a...vc3d-stop-growth)).
+- **`voxelize_objs` did not start with only the `label-transfer` extra**, because tqdm was missing from it ([labels](https://github.com/samuelemuccio/villa/compare/54e1f07a...zarr-labels-skip-samples)).
+- **`voxelize_objs` said nothing when a surface was outside the volume.** Now it warns, and the help explains how to scale the surfaces ([labels](https://github.com/samuelemuccio/villa/compare/54e1f07a...zarr-labels-skip-samples)).
+- **Reader V5 could write over the mesh, checkpoint or scan it was reading.** Now it refuses before loading the model, and an interrupted `--refine-tifxyz` no longer passes for a good mesh ([batch](https://github.com/samuelemuccio/reader-v5/compare/pr-sampler...pr-batch)).
+- **On Windows, Reader V5 could not write names with accents.** Now it can ([batch](https://github.com/samuelemuccio/reader-v5/compare/pr-sampler...pr-batch)).
 
 ## What did not work, and our own mistakes
 
@@ -341,7 +341,7 @@ The commit of this version behind each result:
 | 38 surfaces in one command | 1085bed |
 | Notebook, 6 turns | bcb5ca3f against Villa's 9adb258d |
 
-The commits proposed are ea58fedc for the labels, e3d719f3 for flat ink, 39b180d1 for the ink near a surface, 500a1c83 for Stop, 8cde832, ab127a6, f723ef0 and bc4240a for Reader V5, and ea8cac7 for sheetwalk. The older Reader V5 commits in the table were rearranged before publishing, so they are not in the published history. The notebook installs the final label commit. The seven settings were not timed again after the last change of GPU memory. In those runs `batch` reserved 3,134 MiB against 6,900.
+The commits proposed are ea58fedc for the labels, e3d719f3 for flat ink, 39b180d1 for the ink near a surface, 500a1c83 for Stop, 8cde832, ab127a6, f723ef0 and bc4240a for Reader V5, and ea8cac7 for sheetwalk. The older Reader V5 commits in the table were rearranged before publishing, so they are not in the published history. After publication Villa's reviewer added three commits to our branches. e35df78e keeps old normals and frames when a new export fails, and restores the order of `main` when two samples are equally close. Exports with labels alone are unchanged. df91fd76 places the ink correctly on coarser CT levels and on OME-Zarr 0.5. 0893e19a makes Stop work with the neural tracer too, refuses it for custom inpainting and reports saves of corrections correctly. We read that one and did not build it. The times here were taken before them, and the notebook installs the branch with the first. With e35df78e the 67 turns took 36.3 and 35.0 s on the home PC, against 35.5 and 33.7 s without it on the same day, and the labels were the same. On 220 random exports of folded, torn and damaged surfaces e35df78e gives the same labels, normals and frames as `main`, while ea58fedc lost the old output in the 31 that failed. We then added two small fixes. 3f35218a keeps the old labels when an export of labels alone is interrupted, with 0 differences on the same random exports and on the 67 turns. 1599928f keeps the ink writer from reading the empty space between distant cells. The seven settings were not timed again after the last change of GPU memory. In those runs `batch` reserved 3,134 MiB against 6,900.
 
 - Villa's `main` was timed at adbc99aa for `w00` and Paris 4, and at 54e1f07a for the rest, with no change to the label command between the two.
 - The label commit bcb5ca3f was timed three times on `w00` at 38.6, 39.5 and 38.8 s with other work running, and compared with the stored output of `main`, which was timed there once on another day. On the 108 turns of PHerc. 0139 it took 218.4 and 219.3 s against 711.8 and 696.2 s. The final commit, ea58fedc, only frees memory earlier. On Linux it took 0.966 to 0.997 times as long on five cases, median of pairs. On the 108 turns at 74.9 µm it took 223 s against 218 s, where bcb5ca3f was run once. The labels were the same in all of them. On the home PC the final commit took 221.6 and 233.9 s on the 108 turns, against 688.5 and 706.8 s for `main`, about 3 times faster, with 0 of 259,826,824 voxels different. The first picture shows the means of the two pairs of bcb5ca3f. Paris 4 was timed with an earlier commit, 30c62bd7.
