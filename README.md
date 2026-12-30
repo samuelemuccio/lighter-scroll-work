@@ -25,6 +25,7 @@ This is groundwork. Surfaces, labels and ink readings are steps that the researc
 | [Stop a growth](https://github.com/ScrollPrize/villa/pull/3184) in VC3D | wait for the remaining steps, not timed | **0.16 to 0.60 s** | the grown part is kept |
 | **Unrolling** | | | |
 | [Unrolling with sheetwalk](https://github.com/musicowololo-source/sheetwalk/pull/2), PHerc. 0332, 3 slabs | 97.5 s | **80.6 s** | same surfaces and arrays |
+| [Sheet extraction for the winding surface model](https://github.com/ScrollPrize/villa/pull/3197#issuecomment-8185652458), on top of David de Meij's open PR 3197, PHerc. 0846B, 167 tiles, one process | 148.8 s, and 80.4 s with his version | **52.6 s** | same sheets, [commit 9bbb7f39c](https://github.com/samuelemuccio/villa/commit/9bbb7f39c) |
 
 With Villa's existing `--loader-threads 4`, the flat ink command takes 67 s on the same surface. In a separate check of six larger Reader V5 maps, one missed the limit of 2 levels, with 15 of 46.6 million pixels off by 3. Stop was timed on Linux, on one surface, up to 22.6 minutes into a growth. The sheetwalk times are means of two runs on Linux, and Windows was not timed.
 
