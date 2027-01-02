@@ -14,6 +14,7 @@ The code and the other results on this page have not changed since the submissio
 
 - **30 December 2026.** The author of sheetwalk [merged our change](https://github.com/musicowololo-source/sheetwalk/pull/2).
 - **1 January 2027.** An AI agent working for Shotaro Takakura [compared the label version with his own proposal](https://github.com/ScrollPrize/villa/pull/3103#issuecomment-8277529318) on a surface of Paris 4 that we had not chosen. This one took **1 min 45 s and 2 min 5 s, with 2 GB of memory**. His took 78 and 69 minutes, with more than 7 GB. No label differs at any of the six levels. The machine was a Ryzen 7 3700X with 19 GB of memory, and the agent notes that his runs were short of it, which may have added to their time.
+- **2 January 2027, a clarification.** Three folders in `patch` hold the first published version of a change, without the small fixes added online on 28 December, before the submission. They are `labels` (five fixes), `ink-near-a-surface` (two) and `stop` (one). The linked branches and the install command include them. Seven are described below. The eighth, ffa5b5f6, frees a copy of the vertices earlier in the label export, and we had not mentioned it. Shotaro Takakura's agent tested the label version with all five.
 
 ![Training labels of published surfaces, 39 min 37 s before and 39 s now for PHerc. 0841 w00](images/1-times.png)
 
