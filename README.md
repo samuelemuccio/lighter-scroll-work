@@ -8,6 +8,13 @@ The 67 turns of PHerc. 0332 published with [sheetwalk](https://github.com/musico
 
 This is groundwork. Surfaces, labels and ink readings are steps that the research repeats, so making them light lets more people take part, also without a lab or a rented machine. It covers Villa, VC3D, Reader V5 and sheetwalk. The author of sheetwalk read our change line by line, ran the tests and [merged it on 30 December](https://github.com/musicowololo-source/sheetwalk/pull/2). The proposals to Villa, VC3D and Reader V5 are still open. Villa's automated reviewer repeated the comparison of the [notebook](https://colab.research.google.com/github/samuelemuccio/lighter-scroll-work/blob/main/labels.ipynb) on its own, 29.9 s against 75.5 s with 0 of 14,965,372 labelled voxels different. It corrected three of the proposals and recommended merging them, [labels](https://github.com/ScrollPrize/villa/pull/3183#issuecomment-8144694050), [ink near a surface](https://github.com/ScrollPrize/villa/pull/3185#issuecomment-8144704882) and [Stop](https://github.com/ScrollPrize/villa/pull/3184#issuecomment-8144995410). The same story is also [a page with moving pictures](https://samuelemuccio.github.io/lighter-scroll-work/), in English and Italian.
 
+## Updates after the December submission
+
+The code and the other results on this page have not changed since the submission of 30 December 2026.
+
+- **30 December 2026.** The author of sheetwalk [merged our change](https://github.com/musicowololo-source/sheetwalk/pull/2).
+- **1 January 2027.** An AI agent working for Shotaro Takakura [compared the label version with his own proposal](https://github.com/ScrollPrize/villa/pull/3103#issuecomment-8277529318) on a surface of Paris 4 that we had not chosen. This one took **1 min 45 s and 2 min 5 s, with 2 GB of memory**. His took 78 and 69 minutes, with more than 7 GB. No label differs at any of the six levels. The machine was a Ryzen 7 3700X with 19 GB of memory, and the agent notes that his runs were short of it, which may have added to their time.
+
 ![Training labels of published surfaces, 39 min 37 s before and 39 s now for PHerc. 0841 w00](images/1-times.png)
 
 | What you do | Before | Now | Result |
